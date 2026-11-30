@@ -353,7 +353,7 @@ Reports lock and must return promptly. Drivers that stamp observations use
 `RequestContext::with_field_order` for callbacks and every read, keeping sample and value-change
 sequences monotone across link reconnects. A command can report samples and their coverage together
 through `Reporter::report_answered_state`.
-If a write without a `request-id` displaces an observed field or the field is retracted before its target goes quiet, the next answer still credits the old ID. Store's commanded protocol always stamps a `request-id`, and the next keyed request for that field replaces the old ID.
+If a write without a `request-id` displaces an observed field or the field is retracted before its target goes quiet, the next answer can credit the old ID. Store's commanded protocol always stamps a `request-id`, and the next keyed request for that field replaces the old ID.
 
 ## Retained recovery for managed bridges
 
