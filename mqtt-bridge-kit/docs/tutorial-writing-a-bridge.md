@@ -34,8 +34,8 @@ is one trait, `DeviceDriver`, with eight operations (`probe` has a default), eac
 deadline and an error class.
 
 The runtime calls your driver from one task at a time, so a protocol that needs strict
-command-then-reply sequencing gets it for free. It bounds every call with a deadline, so **your driver
-needs no timeouts of its own**: an overrun is a lost link, never a hang.
+command-then-reply sequencing gets it for free. It bounds device operations with deadlines, so
+**your driver needs no timeouts of its own**. An operation that overruns loses the link.
 
 ## 1. The device
 
@@ -368,10 +368,12 @@ Implement `state_comparator(&self) -> Option<impl Fn(&str, &str, &Value, &Value)
 and return `Some` with a pure comparator that receives the target, property and
 two values. Decode both values, compare their endpoints, and return false for
 malformed values. Delegate ordinary properties to `default_state_values_equal`.
-The runtime calls the comparator under the operation watchdog to check for
-already-satisfied requests and changes from pre-outage state. It can call the
-comparator again when a newer observation wins. The tutorial lamp uses the
-built-in numeric comparison by leaving `state_comparator` at its default `None`.
+The accessor runs outside the operation clock. The runtime calls the returned
+comparator inside that clock to check for already-satisfied requests and changes
+from pre-outage state. It can call the comparator again when a newer observation
+wins. If the comparison misses its deadline, checked requests end with a
+`Superseded` Error. The tutorial lamp uses the built-in numeric comparison by
+leaving `state_comparator` at its default `None`.
 
 ## 7. `apply`, and `Partial`
 

@@ -571,10 +571,12 @@ for malformed driver-specific values.
 The default, exported as `default_state_values_equal`, compares JSON numbers by
 numeric value, compares two integers exactly, and compares other values exactly.
 Rust drivers returning `None` and stdio plugins use this default. Returning the
-comparator and calling it must both be pure and quick. The runtime validates
-requests first, runs the comparator under the operation watchdog, then rechecks
-request ownership, mapping authority and expiry. It compares again if a checked
-field's winning value changes during comparison.
+comparator and calling it must both be pure and quick. The accessor runs outside
+the operation clock. After validating requests, the runtime calls the returned
+comparator inside that clock and then rechecks request ownership, mapping
+authority and expiry. It compares again if a checked field's winning value
+changes during comparison. If the comparison misses its deadline, checked
+requests end with a `Superseded` Error.
 
 ## Controllers whose target mappings can change
 
@@ -683,7 +685,7 @@ The reason the runtime exists: the bridges it replaces each hung in some copy of
 it guarantees to a bridge (details and arguments in the spec's §5.2 and
 [`docs/wait-registry.md`](docs/wait-registry.md)):
 
-- **A device call never hangs the bridge.** Every driver call is bounded (connect, operation, probe,
+- **A device call never hangs the bridge.** Every device operation is bounded (connect, operation, probe,
   disconnect) and its future dropped at the deadline; an overrun is a lost link. A synchronous library
   goes through `ctx.blocking`, whose overrun abandons its thread, and whose threads are budgeted (four
   for operations, sixteen for helpers).

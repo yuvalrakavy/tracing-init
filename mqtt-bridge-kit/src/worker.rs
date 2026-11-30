@@ -1060,10 +1060,14 @@ impl<D: DeviceDriver> Worker<D> {
         };
         let mut current = current_values();
         let (values, decisions) = if let Some(equal) = self.driver.state_comparator() {
+            if let Some(lost) = handle.loss() {
+                return Err(lost);
+            }
             // Keep retries under one watchdog and release the model lock before calling the driver.
+            let deadline = tokio::time::Instant::now() + timing.operation;
+            let mut values = values;
             let comparison = async {
-                let mut values = values;
-                loop {
+                while tokio::time::Instant::now() < deadline {
                     let decisions: BTreeMap<_, _> = values
                         .iter()
                         .filter(|value| value.check.any())
@@ -1076,22 +1080,48 @@ impl<D: DeviceDriver> Worker<D> {
                         })
                         .collect();
                     // All outcomes, including satisfaction, require live request ownership.
-                    values = self.mailbox.revalidate(values);
+                    values = self.mailbox.revalidate(std::mem::take(&mut values));
                     let latest = current_values();
                     let changed = values.iter().filter(|value| value.check.any()).any(|value| {
                         let previous = current.as_ref().and_then(|fields| fields.get(&value.property));
                         let winning = latest.as_ref().and_then(|fields| fields.get(&value.property));
-                        previous != winning
+                        // JSON equality hides distinctions such as the sign of zero.
+                        previous.map(Value::to_string) != winning.map(Value::to_string)
                     });
                     if !changed {
-                        return Ok((values, Some(decisions)));
+                        return Some(decisions);
                     }
                     current = latest;
                     // Let the operation timeout or link loss take effect if observations keep changing.
                     tokio::task::yield_now().await;
                 }
+                None
             };
-            op(handle, timing.operation, "compare_state", comparison).await.map_err(link_error)?
+            handle.set_deadline(Some(deadline.into_std()));
+            // WAIT: device-op
+            let result = tokio::select! {
+                biased;
+                done = tokio::time::timeout_at(deadline, crate::link::under_deadline(deadline.into_std(), comparison)) => Ok(done.ok().flatten()),
+                lost = handle.lost() => Err(lost),
+            };
+            handle.set_deadline(None);
+            match result? {
+                Some(decisions) if tokio::time::Instant::now() < deadline => (values, Some(decisions)),
+                _ => {
+                    let (checked, live): (Vec<_>, Vec<_>) = self.mailbox.revalidate(values).into_iter().partition(|v| v.check.any());
+                    self.mailbox.retain_in_flight(|value| !value.check.any());
+                    for value in &checked {
+                        self.reports.request_error(
+                            ErrorReport::new(Reason::Superseded, "the device's state did not stabilize before the comparison deadline")
+                                .context(&value.context)
+                                .target(Some(&value.target))
+                                .property(&value.property),
+                        );
+                    }
+                    self.abandon(checked.iter());
+                    (live, None)
+                }
+            }
         } else {
             (values, None)
         };

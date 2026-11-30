@@ -344,7 +344,7 @@ impl std::fmt::Debug for dyn AnswerObserver {
 /// single-threaded runtime: its futures need not be `Send`, but the driver itself moves there, so
 /// it is `Send + 'static`.
 ///
-/// **Deadlines.** Every call except `info` is bounded by the runtime, from [`Timing`] (each
+/// **Deadlines.** Driver operations are bounded by the runtime, from [`Timing`] (each
 /// overridable on the command line): `connect` by `connect`, `probe` by `probe_deadline`,
 /// `disconnect` by `operation` after a lost link and by a fixed two seconds at shutdown, the rest by
 /// `operation`. The bound drops the call's future,
@@ -388,10 +388,12 @@ pub trait DeviceDriver: Send + 'static {
     /// measured endpoint can be equal across different command-duration annotations.
     ///
     /// Return `None` for the runtime's built-in comparison. Returning the
-    /// comparator and calling it must both be pure and quick. The comparator
-    /// runs under the operation watchdog and can run again if the winning
-    /// observation changes. Return false for malformed driver-specific values
-    /// and delegate ordinary properties to [`default_state_values_equal`].
+    /// comparator and calling it must both be pure and quick. The accessor runs
+    /// outside the operation clock. The returned comparator runs inside it and
+    /// can run again if the winning observation changes. If the comparison
+    /// misses its deadline, checked requests end with a `Superseded` Error.
+    /// Return false for malformed driver-specific values and delegate ordinary
+    /// properties to [`default_state_values_equal`].
     fn state_comparator(&self) -> Option<impl Fn(&str, &str, &Value, &Value) -> bool + '_> {
         None::<fn(&str, &str, &Value, &Value) -> bool>
     }

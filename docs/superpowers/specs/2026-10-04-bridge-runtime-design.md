@@ -76,8 +76,8 @@ protocol.
 ## 4. The driver API
 
 A driver is one object, called by one runtime task at a time, so a device protocol that needs strict
-sequencing gets it for free. Every call carries a deadline the runtime enforces; an overrun counts as a
-lost link, never a hang.
+sequencing gets it for free. The runtime enforces a deadline for each device operation. An operation
+that overruns loses the link.
 
 ### 4.1 Operations the driver implements
 
@@ -104,10 +104,12 @@ integers exactly, and other values exactly.
 
 Rows 1 and 4 of the outage conflict rule compare current state with the request
 and the pre-outage baseline, respectively. The driver must supply and call the
-comparator without I/O or mutation. The runtime validates requests first and
-runs the custom comparator under the operation watchdog. After each comparison
-it revalidates request ownership, generation authority and expiry, and repeats
-the comparison if a checked field's winning value changed.
+comparator without I/O or mutation. The accessor runs outside the operation
+clock. After validating requests, the runtime calls the returned comparator
+inside that clock. After each comparison it revalidates request ownership,
+generation authority and expiry, and repeats the comparison if a checked
+field's winning value changed. If the comparison misses its deadline, checked
+requests end with a `Superseded` Error.
 
 ### 4.2 The link context
 

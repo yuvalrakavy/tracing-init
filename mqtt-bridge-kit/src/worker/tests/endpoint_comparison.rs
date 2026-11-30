@@ -1,15 +1,20 @@
-use std::sync::mpsc::sync_channel;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, sync_channel, Sender};
 
 use super::*;
 
 struct EndpointDriver {
     clock: Arc<OpClock>,
     during_comparison: Option<Box<dyn Fn() + Send>>,
+    read_output: Option<Value>,
+    connected: Option<Sender<LinkHandle>>,
+    writes: Arc<AtomicUsize>,
 }
 
 impl Default for EndpointDriver {
     fn default() -> Self {
-        Self { clock: Arc::new(OpClock::new()), during_comparison: None }
+        Self { clock: Arc::new(OpClock::new()), during_comparison: None, read_output: None, connected: None, writes: Arc::default() }
     }
 }
 
@@ -25,6 +30,9 @@ impl DeviceDriver for EndpointDriver {
             if let Some(action) = &self.during_comparison {
                 action();
             }
+            if let Some((left, right)) = left.as_f64().zip(right.as_f64()) {
+                return left.to_bits() == right.to_bits();
+            }
             let endpoint = |value: &Value| -> Option<u32> {
                 let (level, duration) = value.as_str()?.split_once('@')?;
                 let level = level.parse::<u32>().ok()?;
@@ -35,14 +43,19 @@ impl DeviceDriver for EndpointDriver {
         })
     }
 
-    async fn connect(&mut self, _: &mut LinkContext) -> Result<(), LinkError> {
+    async fn connect(&mut self, context: &mut LinkContext) -> Result<(), LinkError> {
+        if let Some(connected) = &self.connected {
+            connected.send(context.handle()).unwrap();
+        }
         Ok(())
     }
     async fn disconnect(&mut self) {}
     async fn read_state(&mut self, _: Scope) -> Result<Vec<crate::TargetState>, OpError> {
-        panic!("the proving observation should satisfy the conflict read")
+        let output = self.read_output.clone().expect("the proving observation should satisfy the conflict read");
+        Ok(vec![crate::TargetState::new("u1", output_values(output))])
     }
     async fn apply(&mut self, _: &str, _: &PropertyMap) -> Result<(), OpError> {
+        self.writes.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
     async fn execute(&mut self, _: Option<&str>, _: &crate::CommandCall) -> Result<Option<Value>, OpError> {
@@ -55,6 +68,10 @@ impl DeviceDriver for EndpointDriver {
 
 fn output_request(wanted: &str, conflict: Conflict) -> StateValue {
     StateValue { property: "output".into(), ..request(json!(wanted), conflict) }
+}
+
+fn output_values(value: Value) -> PropertyMap {
+    [("output".into(), value)].into_iter().collect()
 }
 
 async fn decide(
@@ -108,7 +125,13 @@ async fn endpoint_comparison_ignores_annotation_when_detecting_outage_changes() 
     assert_eq!(endpoint_decision(Some("10@2"), "malformed", "malformed", Conflict::DeviceWins).await, (0, 1));
 }
 
-async fn compare_with_concurrent_change(retire: bool) -> (usize, Vec<ErrorReport>) {
+enum ConcurrentChange {
+    Observation,
+    Retirement,
+    SignedZero,
+}
+
+async fn compare_with_concurrent_change(change: ConcurrentChange) -> (usize, Vec<ErrorReport>) {
     let mailbox = Mailbox::new();
     let reports = Reports::new();
     mailbox.bind_reports(&reports);
@@ -122,24 +145,35 @@ async fn compare_with_concurrent_change(retire: bool) -> (usize, Vec<ErrorReport
             .unwrap()
             .with_field_order([("output".into(), crate::FieldOrder { sample_seq: seq, change_seq: seq })].into())
     };
-    let values = |level| [("output".into(), json!(level))].into_iter().collect::<PropertyMap>();
+    let (before, wanted) = match change {
+        ConcurrentChange::SignedZero => (json!(0.0), json!(2.0)),
+        _ => (json!("10@0"), json!("37@8")),
+    };
     mailbox.post_state(
-        StateValue { context: context.with_request_id(Some(&"a".repeat(64))).unwrap(), ..output_request("37@8", Conflict::DeviceWins) },
+        StateValue {
+            property: "output".into(),
+            context: context.with_request_id(Some(&"a".repeat(64))).unwrap(),
+            ..request(wanted, Conflict::DeviceWins)
+        },
         false,
     );
     mailbox.connected();
     let Work::Apply { target, values: requests } = mailbox.try_take().unwrap() else { panic!("expected held apply") };
-    let current = values("10@0");
+    let current = output_values(before);
     let change = std::cell::RefCell::new(Some({
         let reports = reports.clone();
-        let newer_order = ordered(12);
-        let newer_values = values("12@0");
-        move || {
-            if retire {
+        move || match change {
+            ConcurrentChange::Retirement => {
                 reports.replace_generations(&table("g1"), table("g2")).unwrap();
-            } else {
-                reports.state_with_context("u1", newer_values, false, &newer_order);
+            }
+            ConcurrentChange::Observation => {
+                reports.state_with_context("u1", output_values(json!("12@0")), false, &ordered(12));
                 assert_eq!(reports.values_of("u1").unwrap()["output"], "12@0");
+            }
+            ConcurrentChange::SignedZero => {
+                reports.state_with_context("u1", output_values(json!(1.0)), false, &ordered(11));
+                reports.state_with_context("u1", output_values(json!(-0.0)), false, &ordered(12));
+                assert!(reports.values_of("u1").unwrap()["output"].as_f64().unwrap().is_sign_negative());
             }
         }
     }));
@@ -166,7 +200,7 @@ async fn compare_with_concurrent_change(retire: bool) -> (usize, Vec<ErrorReport
 
 #[tokio::test]
 async fn endpoint_comparison_uses_a_newer_winning_observation() {
-    let (written, errors) = compare_with_concurrent_change(false).await;
+    let (written, errors) = compare_with_concurrent_change(ConcurrentChange::Observation).await;
     assert_eq!(written, 0, "DeviceWins applied a request over a newer winning observation");
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].reason, Reason::Superseded);
@@ -176,11 +210,161 @@ async fn endpoint_comparison_uses_a_newer_winning_observation() {
 
 #[tokio::test]
 async fn endpoint_comparison_refuses_a_mapping_retired_during_comparison() {
-    let (written, errors) = compare_with_concurrent_change(true).await;
+    let (written, errors) = compare_with_concurrent_change(ConcurrentChange::Retirement).await;
     assert_eq!(written, 0);
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].reason, Reason::Refused);
     assert_eq!(errors[0].error, "the request mapping was retired");
+    assert_eq!(errors[0].context.request_id(), Some("a".repeat(64).as_str()));
+}
+
+#[tokio::test]
+async fn endpoint_comparison_retries_when_the_winning_zero_changes_sign() {
+    let (written, errors) = compare_with_concurrent_change(ConcurrentChange::SignedZero).await;
+    assert_eq!(written, 0, "DeviceWins applied a request over a newer negative zero");
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].reason, Reason::Superseded);
+    assert_eq!(errors[0].context.request_id(), Some("a".repeat(64).as_str()));
+}
+
+fn output_request_with_id(conflict: Conflict) -> StateValue {
+    StateValue { context: RequestContext::default().with_request_id(Some(&"a".repeat(64))).unwrap(), ..output_request("37@8", conflict) }
+}
+
+async fn poll_pending<T: std::fmt::Debug>(future: Pin<&mut impl Future<Output = T>>) {
+    tokio::select! {
+        biased;
+        result = future => panic!("expected a pending worker operation, got {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn endpoint_comparison_churn_ends_once_across_reconnect() {
+    let mailbox = Mailbox::new();
+    let reports = Reports::new();
+    mailbox.bind_reports(&reports);
+    mailbox.post_state(output_request_with_id(Conflict::DeviceWins), false);
+    let (connected, links) = channel();
+    let comparisons = Arc::new(AtomicUsize::new(0));
+    let driver = EndpointDriver {
+        read_output: Some(json!("10@0")),
+        connected: Some(connected),
+        during_comparison: Some(Box::new({
+            let reports = reports.clone();
+            let comparisons = comparisons.clone();
+            move || {
+                let call = comparisons.fetch_add(1, Ordering::Relaxed);
+                let output = format!("{}@0", 11 + call % 3);
+                reports.state("u1", output_values(json!(output)), false);
+            }
+        })),
+        ..EndpointDriver::default()
+    };
+    let writes = driver.writes.clone();
+    let clock = driver.clock.clone();
+    let mut info = DriverInfo::default();
+    info.timing.retry = Duration::from_secs(20);
+    let elapsed = info.timing.operation + Duration::from_secs(1);
+    let mut worker = Worker::new(driver, info, "i", mailbox.clone(), reports.clone());
+    worker.clock = clock;
+    let run = worker.run();
+    tokio::pin!(run);
+
+    poll_pending(run.as_mut()).await;
+    let first = links.try_recv().expect("initial connect must reach catch-up");
+    assert!(comparisons.load(Ordering::Relaxed) > 0, "catch-up never called the comparator");
+    for _ in 0..3 {
+        let previous = comparisons.load(Ordering::Relaxed);
+        poll_pending(run.as_mut()).await;
+        assert!(comparisons.load(Ordering::Relaxed) > previous, "churn did not force another comparison pass");
+    }
+    tokio::time::advance(elapsed).await;
+    poll_pending(run.as_mut()).await;
+    let timed_out = comparisons.load(Ordering::Relaxed);
+    let before_reconnect = reports.take();
+
+    // Exercise reconnect even when comparison expiry leaves the original link healthy.
+    first.link_lost("test transport disconnected after the comparison deadline");
+    poll_pending(run.as_mut()).await;
+    tokio::time::advance(Duration::from_secs(21)).await;
+    poll_pending(run.as_mut()).await;
+    assert_eq!(links.try_recv().expect("worker did not reconnect").generation(), 2);
+    assert_eq!(comparisons.load(Ordering::Relaxed), timed_out, "the timed-out request was compared again after reconnect");
+    assert!(links.try_recv().is_err(), "the worker reconnected again");
+    assert!(mailbox.try_take().is_none(), "the timed-out request is still waiting");
+    assert_eq!(writes.load(Ordering::Relaxed), 0);
+    assert_eq!(before_reconnect.status, Some(LinkStatus::Connected), "comparison timeout took the healthy link down");
+    assert!(reports.take().answer_errors.is_empty(), "reconnect emitted a second terminal Error");
+    let errors = before_reconnect.answer_errors;
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].reason, Reason::Superseded);
+    assert_eq!(errors[0].context.request_id(), Some("a".repeat(64).as_str()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn endpoint_comparison_does_not_retry_after_the_deadline() {
+    let mailbox = Mailbox::new();
+    let reports = Reports::new();
+    mailbox.bind_reports(&reports);
+    mailbox.post_state(output_request_with_id(Conflict::RequestWins), false);
+    mailbox.connected();
+    let comparisons = Arc::new(AtomicUsize::new(0));
+    let driver = EndpointDriver {
+        during_comparison: Some(Box::new({
+            let reports = reports.clone();
+            let comparisons = comparisons.clone();
+            move || {
+                if comparisons.fetch_add(1, Ordering::Relaxed) == 0 {
+                    reports.state("u1", output_values(json!("12@0")), false);
+                }
+            }
+        })),
+        ..EndpointDriver::default()
+    };
+    let operation = decide(driver, mailbox, reports.clone(), None, json!({"output":"10@0"}));
+    tokio::pin!(operation);
+    poll_pending(operation.as_mut()).await;
+    assert_eq!(comparisons.load(Ordering::Relaxed), 1);
+    tokio::time::advance(DriverInfo::default().timing.operation + Duration::from_secs(1)).await;
+    let apply = tokio::time::timeout(Duration::from_secs(1), operation).await.expect("comparison did not finish after its deadline");
+    assert_eq!(comparisons.load(Ordering::Relaxed), 1, "comparison retried after the shared deadline");
+    assert!(apply.is_empty(), "a late comparison authorized a write");
+    let errors = reports.take().answer_errors;
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].reason, Reason::Superseded);
+    assert_eq!(errors[0].context.request_id(), Some("a".repeat(64).as_str()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn endpoint_comparison_rejects_a_result_that_finishes_after_the_deadline() {
+    struct Noop;
+    impl std::task::Wake for Noop {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    let mailbox = Mailbox::new();
+    let reports = Reports::new();
+    mailbox.bind_reports(&reports);
+    mailbox.post_state(output_request_with_id(Conflict::RequestWins), false);
+    mailbox.connected();
+    let driver = EndpointDriver {
+        during_comparison: Some(Box::new(|| {
+            let elapsed = DriverInfo::default().timing.operation + Duration::from_secs(1);
+            let mut advance = std::pin::pin!(tokio::time::advance(elapsed));
+            let waker = std::task::Waker::from(Arc::new(Noop));
+            // The first poll advances time before yielding, inside this comparison pass.
+            assert!(advance.as_mut().poll(&mut std::task::Context::from_waker(&waker)).is_pending());
+        })),
+        ..EndpointDriver::default()
+    };
+    let apply = tokio::time::timeout(Duration::from_secs(20), decide(driver, mailbox, reports.clone(), None, json!({"output":"10@0"})))
+        .await
+        .expect("comparison did not finish after its deadline");
+    assert!(apply.is_empty(), "a result that finished after the deadline authorized a write");
+    let errors = reports.take().answer_errors;
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].reason, Reason::Superseded);
     assert_eq!(errors[0].context.request_id(), Some("a".repeat(64).as_str()));
 }
 
