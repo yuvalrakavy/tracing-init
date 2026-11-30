@@ -94,18 +94,20 @@ lost link, never a hang.
 
 #### Optional state-value comparison
 
-`DeviceDriver::state_values_equal(target, property, left, right) -> bool` is an
-optional Rust hook. Its default, `default_state_values_equal`, compares JSON
-numbers by numeric value, two integers exactly, and other values exactly. Drivers
-can compare measured endpoints in values that also carry command annotations,
-such as a remembered fade duration. Driver-specific malformed values compare
-unequal. Stdio plugins use the default.
+`DeviceDriver::state_comparator()` is an optional Rust hook. `Some(comparator)`
+supplies a function of `(target, property, left, right)` returning a `bool`.
+Drivers can compare measured endpoints in values that also carry command
+annotations, such as a remembered fade duration. Driver-specific malformed
+values compare unequal. Rust drivers returning `None` and stdio plugins use
+`default_state_values_equal`, which compares JSON numbers by numeric value, two
+integers exactly, and other values exactly.
 
-Rows 1 and 4 of the outage conflict rule use the hook to compare current state
-with the request and the pre-outage baseline, respectively. The comparison runs
-under the operation watchdog. The driver must perform it without I/O or mutation.
-Pure request validation precedes comparison, and the runtime revalidates request
-ownership, generation authority and expiry before using the result.
+Rows 1 and 4 of the outage conflict rule compare current state with the request
+and the pre-outage baseline, respectively. The driver must supply and call the
+comparator without I/O or mutation. The runtime validates requests first and
+runs the custom comparator under the operation watchdog. After each comparison
+it revalidates request ownership, generation authority and expiry, and repeats
+the comparison if a checked field's winning value changed.
 
 ### 4.2 The link context
 

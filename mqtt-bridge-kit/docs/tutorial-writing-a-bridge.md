@@ -364,12 +364,14 @@ this runtime replaced.) Reserve `Link` for the connection failing.
 
 If a state value encodes a measured level and a remembered fade duration, the
 measured level determines whether the physical device changed during an outage.
-Override the pure `state_values_equal(target, property, left, right)` hook for
-that property. Decode both values, compare their endpoints, and return false for
+Implement `state_comparator(&self) -> Option<impl Fn(&str, &str, &Value, &Value) -> bool + '_>`
+and return `Some` with a pure comparator that receives the target, property and
+two values. Decode both values, compare their endpoints, and return false for
 malformed values. Delegate ordinary properties to `default_state_values_equal`.
-The runtime uses the hook for the already-satisfied check and for the comparison
-with pre-outage state, under the operation watchdog. The tutorial lamp uses the
-default numeric comparison for its levels.
+The runtime calls the comparator under the operation watchdog to check for
+already-satisfied requests and changes from pre-outage state. It can call the
+comparator again when a newer observation wins. The tutorial lamp uses the
+built-in numeric comparison by leaving `state_comparator` at its default `None`.
 
 ## 7. `apply`, and `Partial`
 

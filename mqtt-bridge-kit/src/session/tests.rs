@@ -84,11 +84,15 @@ fn restricted_assume_requires_an_accepted_assumed_feedback_config() {
     device.mailbox.configured("t1", None);
     check_assume(false, "accepted withdrawal");
 
-    for config in [observed, json!({})] {
+    for (config, stage) in [(observed, "accepted observed feedback"), (json!({}), "accepted Config without a feedback override")] {
+        device.mailbox.post_config("t1", Some(assumed.clone()));
+        take_config();
+        device.mailbox.configured("t1", Some(&assumed));
+        check_assume(true, "accepted assumed feedback before replacement");
         device.mailbox.post_config("t1", Some(config.clone()));
         take_config();
         device.mailbox.configured("t1", Some(&config));
-        check_assume(false, "accepted Config without explicit assumed feedback");
+        check_assume(false, stage);
     }
 }
 

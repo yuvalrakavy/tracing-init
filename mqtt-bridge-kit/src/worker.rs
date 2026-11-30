@@ -183,7 +183,6 @@ fn batch_context(original: &RequestContext, values: &[StateValue]) -> RequestCon
 ///    `RequestWins` applied;
 /// 4. changed since before → `DeviceWins` supersedes, `RequestWins` applies;
 /// 5. otherwise → applied.
-#[cfg(test)]
 fn resolve(value: &StateValue, current: Option<&Value>, before: Option<&Value>) -> Resolution {
     resolve_by(value, current, before, crate::default_state_values_equal)
 }
@@ -1052,34 +1051,62 @@ impl<D: DeviceDriver> Worker<D> {
             }
         }
         let befores = self.befores();
-        let current = if assumed {
-            self.reports.values_of(target)
-        } else {
-            evidence.and_then(|(context, fields)| self.reports.winning_values(target, context, fields))
-        };
-        // Arm the watchdog before calling the synchronous driver hook.
-        let comparison = async {
-            let mut decisions = BTreeMap::new();
-            for value in &values {
-                let decision = if value.check.any() {
-                    resolve_by(value, current.as_ref().and_then(|c| c.get(&value.property)), befores.of(value), |left, right| {
-                        self.driver.state_values_equal(&value.target, &value.property, left, right)
-                    })
-                } else {
-                    // A live value, taken with a checked one, is applied as it is.
-                    Resolution::Apply
-                };
-                decisions.insert(value.property.clone(), decision);
+        let current_values = || {
+            if assumed {
+                self.reports.values_of(target)
+            } else {
+                evidence.and_then(|(context, fields)| self.reports.winning_values(target, context, fields))
             }
-            Ok(decisions)
         };
-        let decisions = op(handle, timing.operation, "compare_state", comparison).await.map_err(link_error)?;
-        // Another thread may change request ownership while the hook runs. Revalidate
-        // every outcome, including satisfied requests, so expiry is accounted for.
-        let values = self.mailbox.revalidate(values);
+        let mut current = current_values();
+        let (values, decisions) = if let Some(equal) = self.driver.state_comparator() {
+            // Keep retries under one watchdog and release the model lock before calling the driver.
+            let comparison = async {
+                let mut values = values;
+                loop {
+                    let decisions: BTreeMap<_, _> = values
+                        .iter()
+                        .filter(|value| value.check.any())
+                        .map(|value| {
+                            let observed = current.as_ref().and_then(|fields| fields.get(&value.property));
+                            let decision = resolve_by(value, observed, befores.of(value), |left, right| {
+                                equal(&value.target, &value.property, left, right)
+                            });
+                            (value.property.clone(), decision)
+                        })
+                        .collect();
+                    // All outcomes, including satisfaction, require live request ownership.
+                    values = self.mailbox.revalidate(values);
+                    let latest = current_values();
+                    let changed = values.iter().filter(|value| value.check.any()).any(|value| {
+                        let previous = current.as_ref().and_then(|fields| fields.get(&value.property));
+                        let winning = latest.as_ref().and_then(|fields| fields.get(&value.property));
+                        previous != winning
+                    });
+                    if !changed {
+                        return Ok((values, Some(decisions)));
+                    }
+                    current = latest;
+                    // Let the operation timeout or link loss take effect if observations keep changing.
+                    tokio::task::yield_now().await;
+                }
+            };
+            op(handle, timing.operation, "compare_state", comparison).await.map_err(link_error)?
+        } else {
+            (values, None)
+        };
         let (mut apply, mut superseded, mut unknown, mut satisfied) = (Vec::new(), Vec::new(), Vec::new(), 0);
         for value in values {
-            match decisions[&value.property] {
+            if !value.check.any() {
+                // A live value, taken with a checked one: applied as it is (review MINOR 3).
+                apply.push(value);
+                continue;
+            }
+            let decision = match &decisions {
+                Some(decisions) => decisions[&value.property],
+                None => resolve(&value, current.as_ref().and_then(|c| c.get(&value.property)), befores.of(&value)),
+            };
+            match decision {
                 Resolution::Apply => apply.push(value),
                 Resolution::Satisfied => satisfied += 1,
                 Resolution::Superseded => superseded.push(value),

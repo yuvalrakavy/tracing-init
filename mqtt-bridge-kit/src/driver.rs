@@ -382,16 +382,18 @@ pub trait DeviceDriver: Send + 'static {
         None
     }
 
-    /// Compare two values of a target property during outage resolution. The runtime
-    /// uses this to recognize an already-satisfied request and to detect changes
-    /// since the pre-outage observation. For example, a measured endpoint can be
-    /// equal even when its command-duration annotation differs.
+    /// Opt into a comparison of `(target, property, left, right)` during outage
+    /// resolution. The runtime uses it to recognize an already-satisfied request
+    /// and to detect changes since the pre-outage observation. For example, a
+    /// measured endpoint can be equal across different command-duration annotations.
     ///
-    /// The comparison is pure and quick and runs under the operation watchdog.
-    /// Return false for malformed driver-specific values. Delegate ordinary
-    /// properties to [`default_state_values_equal`].
-    fn state_values_equal(&self, _target: &str, _property: &str, left: &Value, right: &Value) -> bool {
-        default_state_values_equal(left, right)
+    /// Return `None` for the runtime's built-in comparison. Returning the
+    /// comparator and calling it must both be pure and quick. The comparator
+    /// runs under the operation watchdog and can run again if the winning
+    /// observation changes. Return false for malformed driver-specific values
+    /// and delegate ordinary properties to [`default_state_values_equal`].
+    fn state_comparator(&self) -> Option<impl Fn(&str, &str, &Value, &Value) -> bool + '_> {
+        None::<fn(&str, &str, &Value, &Value) -> bool>
     }
 
     /// Original inventory mapping versions, captured once alongside [`Self::info`].

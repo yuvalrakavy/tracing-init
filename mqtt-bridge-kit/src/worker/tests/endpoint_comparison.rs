@@ -18,19 +18,21 @@ impl DeviceDriver for EndpointDriver {
         DriverInfo::default()
     }
 
-    fn state_values_equal(&self, target: &str, property: &str, left: &Value, right: &Value) -> bool {
-        assert!(self.clock.deadline().is_some(), "comparison ran outside the operation watchdog");
-        assert_eq!((target, property), ("u1", "output"));
-        if let Some(action) = &self.during_comparison {
-            action();
-        }
-        let endpoint = |value: &Value| -> Option<u32> {
-            let (level, duration) = value.as_str()?.split_once('@')?;
-            let level = level.parse::<u32>().ok()?;
-            duration.parse::<u32>().ok()?;
-            (level <= 100).then_some(level)
-        };
-        endpoint(left).zip(endpoint(right)).is_some_and(|(left, right)| left == right)
+    fn state_comparator(&self) -> Option<impl Fn(&str, &str, &Value, &Value) -> bool + '_> {
+        Some(move |target: &str, property: &str, left: &Value, right: &Value| {
+            assert!(self.clock.deadline().is_some(), "comparison ran outside the operation watchdog");
+            assert_eq!((target, property), ("u1", "output"));
+            if let Some(action) = &self.during_comparison {
+                action();
+            }
+            let endpoint = |value: &Value| -> Option<u32> {
+                let (level, duration) = value.as_str()?.split_once('@')?;
+                let level = level.parse::<u32>().ok()?;
+                duration.parse::<u32>().ok()?;
+                (level <= 100).then_some(level)
+            };
+            endpoint(left).zip(endpoint(right)).is_some_and(|(left, right)| left == right)
+        })
     }
 
     async fn connect(&mut self, _: &mut LinkContext) -> Result<(), LinkError> {
@@ -104,6 +106,82 @@ async fn endpoint_comparison_ignores_annotation_when_detecting_outage_changes() 
     assert_eq!(endpoint_decision(Some("10@2"), "12@0", "37@8", Conflict::RequestWins).await, (1, 0));
     assert_eq!(endpoint_decision(None, "10@0", "37@8", Conflict::DeviceWins).await, (1, 0));
     assert_eq!(endpoint_decision(Some("10@2"), "malformed", "malformed", Conflict::DeviceWins).await, (0, 1));
+}
+
+async fn compare_with_concurrent_change(retire: bool) -> (usize, Vec<ErrorReport>) {
+    let mailbox = Mailbox::new();
+    let reports = Reports::new();
+    mailbox.bind_reports(&reports);
+    let table =
+        |generation: &str| crate::TargetGenerations { instance: "instance".into(), targets: [("u1".into(), generation.into())].into() };
+    let policy = RequestPolicy::Fenced(table("g1"));
+    reports.install_policy(policy.clone());
+    let context = RequestContext::new("g1").unwrap();
+    let ordered = |seq| {
+        RequestContext::new("g1")
+            .unwrap()
+            .with_field_order([("output".into(), crate::FieldOrder { sample_seq: seq, change_seq: seq })].into())
+    };
+    let values = |level| [("output".into(), json!(level))].into_iter().collect::<PropertyMap>();
+    mailbox.post_state(
+        StateValue { context: context.with_request_id(Some(&"a".repeat(64))).unwrap(), ..output_request("37@8", Conflict::DeviceWins) },
+        false,
+    );
+    mailbox.connected();
+    let Work::Apply { target, values: requests } = mailbox.try_take().unwrap() else { panic!("expected held apply") };
+    let current = values("10@0");
+    let change = std::cell::RefCell::new(Some({
+        let reports = reports.clone();
+        let newer_order = ordered(12);
+        let newer_values = values("12@0");
+        move || {
+            if retire {
+                reports.replace_generations(&table("g1"), table("g2")).unwrap();
+            } else {
+                reports.state_with_context("u1", newer_values, false, &newer_order);
+                assert_eq!(reports.values_of("u1").unwrap()["output"], "12@0");
+            }
+        }
+    }));
+    let driver = EndpointDriver {
+        during_comparison: Some(Box::new(move || {
+            if let Some(change) = change.take() {
+                change();
+            }
+        })),
+        ..EndpointDriver::default()
+    };
+    let link = LinkContext::new(1, "i", reports.clone(), Arc::new(Abandoned::default()), driver.clock.clone());
+    let mut worker = Worker::new(driver, DriverInfo::default(), "i", mailbox, reports.clone());
+    worker.before = Some((Instant::now(), [(target.clone(), current.clone())].into()));
+    worker.before_policy = Some(policy);
+    let proving = worker.fold(
+        vec![ContextualState::new(crate::TargetState::new(&target, current), ordered(10))],
+        &reports.observation(&RequestContext::default()),
+    );
+    let apply = worker.decide(&link.handle(), &target, requests, &proving).await.unwrap();
+    let written = worker.write_values(&link.handle(), &target, apply).await.unwrap();
+    (written, reports.take().answer_errors)
+}
+
+#[tokio::test]
+async fn endpoint_comparison_uses_a_newer_winning_observation() {
+    let (written, errors) = compare_with_concurrent_change(false).await;
+    assert_eq!(written, 0, "DeviceWins applied a request over a newer winning observation");
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].reason, Reason::Superseded);
+    assert_eq!(errors[0].error, "the device was changed during the outage; the change at the device wins");
+    assert_eq!(errors[0].context.request_id(), Some("a".repeat(64).as_str()));
+}
+
+#[tokio::test]
+async fn endpoint_comparison_refuses_a_mapping_retired_during_comparison() {
+    let (written, errors) = compare_with_concurrent_change(true).await;
+    assert_eq!(written, 0);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].reason, Reason::Refused);
+    assert_eq!(errors[0].error, "the request mapping was retired");
+    assert_eq!(errors[0].context.request_id(), Some("a".repeat(64).as_str()));
 }
 
 #[derive(Clone, Copy, Debug)]

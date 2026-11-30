@@ -560,19 +560,21 @@ started in-process (`Bridge::start`), for tests and embedders.
 
 ## State equality with command annotations
 
-`DeviceDriver::state_values_equal(target, property, left, right)` optionally
-defines endpoint equality for outage resolution. The runtime uses it to recognize
-an already-satisfied request and to compare current state with its pre-outage
+`DeviceDriver::state_comparator()` can return `Some(comparator)` to define
+endpoint equality for outage resolution. The comparator takes `(target, property,
+left, right)` and returns a `bool`. The runtime uses it to recognize an
+already-satisfied request and to compare current state with its pre-outage
 baseline. For example, when an output value carries both a measured level and a
 remembered fade duration, a driver can compare the measured level. Return false
 for malformed driver-specific values.
 
 The default, exported as `default_state_values_equal`, compares JSON numbers by
 numeric value, compares two integers exactly, and compares other values exactly.
-Rust drivers use this default unless they override the hook. Stdio plugins use
-the default. The hook runs under the operation watchdog and must be pure and
-quick. Request validation runs first. The runtime rechecks original request
-ownership, mapping authority and expiry before using the comparison results.
+Rust drivers returning `None` and stdio plugins use this default. Returning the
+comparator and calling it must both be pure and quick. The runtime validates
+requests first, runs the comparator under the operation watchdog, then rechecks
+request ownership, mapping authority and expiry. It compares again if a checked
+field's winning value changes during comparison.
 
 ## Controllers whose target mappings can change
 

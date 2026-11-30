@@ -10,6 +10,7 @@ struct AnswerDriver {
     reads: Vec<String>,
     read_all: Arc<tokio::sync::Notify>,
     observe: bool,
+    expire_during_conflict_validation: bool,
 }
 
 impl DeviceDriver for AnswerDriver {
@@ -22,6 +23,14 @@ impl DeviceDriver for AnswerDriver {
     }
     fn info(&self) -> DriverInfo {
         DriverInfo { writes: Writes::Acknowledged, feedback: Feedback::Observed, commands: vec![], timing: Default::default() }
+    }
+    fn validate_request(&self, _: Option<&str>, context: &RequestContext, _: RequestKind<'_>) -> Result<(), OpError> {
+        if self.expire_during_conflict_validation && !self.reads.is_empty() {
+            let deadline = context.deadline().expect("request has a deadline");
+            assert!(Instant::now() < deadline, "request expired before post-read validation");
+            std::thread::sleep((deadline + Duration::from_millis(1)).saturating_duration_since(Instant::now()));
+        }
+        Ok(())
     }
     async fn connect(&mut self, _: &mut LinkContext) -> Result<(), LinkError> {
         Ok(())
@@ -66,6 +75,7 @@ fn answer_worker_with_observer(observe: bool) -> (Worker<AnswerDriver>, Arc<Mail
         reads: Vec::new(),
         read_all: Arc::default(),
         observe,
+        expire_during_conflict_validation: false,
     };
     let description = crate::generations::DriverDescription::new(&driver);
     mailbox.install_observer(&reports, description.observer);
@@ -385,6 +395,28 @@ async fn r1_conflicts_use_winning_observed_fields_after_proof_or_direct_read() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn default_comparison_finishes_satisfied_request_silently_after_last_revalidation() {
+    let (mut worker, mailbox, reports) = answer_worker();
+    worker.driver.expire_during_conflict_validation = true;
+    worker.driver.result = Err(OpError::Rejected("satisfied request reached apply".into()));
+    worker.driver.read = Ok(vec![ContextualState::new(
+        crate::TargetState::new("u1", json!({"temp":37.0}).as_object().unwrap().clone()),
+        RequestContext::default(),
+    )]);
+    let value = StateValue {
+        deadline: Some(Instant::now() + Duration::from_millis(400)),
+        context: RequestContext::default().with_request_id(Some(&"a".repeat(64))).unwrap(),
+        ..request(json!(37), Conflict::DeviceWins)
+    };
+    mailbox.post_state(value, true);
+    worker.work(&link_context().handle(), mailbox.try_take().unwrap()).await.unwrap();
+    assert_eq!(worker.driver.reads.len(), 1);
+    let errors = reports.take().answer_errors;
+    assert!(errors.is_empty(), "B1 silently finishes the satisfied request, got {errors:?}");
+    assert_eq!(mailbox.take_expired(), 0);
 }
 
 #[tokio::test]
