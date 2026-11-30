@@ -578,6 +578,9 @@ authority and expiry. It compares again if a checked field's winning value
 changes during comparison. If the comparison misses its deadline, checked
 requests end with a `Superseded` Error.
 
+The comparison budget belongs to one connection. If the link drops during comparison, the value is requeued with other in-flight requests and remains subject to its own expiry.
+A newer report with a value equal under JSON `Value` equality leaves the earlier representation stored, so a comparator that distinguishes values such as signed zero sees that earlier representation.
+
 ## Controllers whose target mappings can change
 
 A fixed `Bridge` can opt into generation fencing with

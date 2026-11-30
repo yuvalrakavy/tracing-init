@@ -1108,8 +1108,11 @@ impl<D: DeviceDriver> Worker<D> {
             match result? {
                 Some(decisions) if tokio::time::Instant::now() < deadline => (values, Some(decisions)),
                 _ => {
-                    let (checked, live): (Vec<_>, Vec<_>) = self.mailbox.revalidate(values).into_iter().partition(|v| v.check.any());
-                    self.mailbox.retain_in_flight(|value| !value.check.any());
+                    let (checked, live) = self.mailbox.claim_comparison_expired(values);
+                    #[cfg(test)]
+                    if let Some(retire) = tests::AFTER_COMPARISON_EXPIRY_REVALIDATION.with(|hook| hook.take()) {
+                        retire();
+                    }
                     for value in &checked {
                         self.reports.request_error(
                             ErrorReport::new(Reason::Superseded, "the device's state did not stabilize before the comparison deadline")

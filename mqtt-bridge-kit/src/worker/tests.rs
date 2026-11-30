@@ -5,6 +5,12 @@ use serde_json::json;
 use super::*;
 use crate::test_support::Capture;
 
+thread_local! {
+    // Run after the expiry path releases the mailbox lock and before it reports any Errors.
+    pub(super) static AFTER_COMPARISON_EXPIRY_REVALIDATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 struct DepthDelayedApply {
     entered: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,

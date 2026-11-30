@@ -128,6 +128,7 @@ async fn endpoint_comparison_ignores_annotation_when_detecting_outage_changes() 
 enum ConcurrentChange {
     Observation,
     Retirement,
+    RetirementAtExpiry,
     SignedZero,
 }
 
@@ -152,7 +153,7 @@ async fn compare_with_concurrent_change(change: ConcurrentChange) -> (usize, Vec
     mailbox.post_state(
         StateValue {
             property: "output".into(),
-            context: context.with_request_id(Some(&"a".repeat(64))).unwrap(),
+            context: context.clone().with_request_id(Some(&"a".repeat(64))).unwrap(),
             ..request(wanted, Conflict::DeviceWins)
         },
         false,
@@ -160,11 +161,18 @@ async fn compare_with_concurrent_change(change: ConcurrentChange) -> (usize, Vec
     mailbox.connected();
     let Work::Apply { target, values: requests } = mailbox.try_take().unwrap() else { panic!("expected held apply") };
     let current = output_values(before);
+    let retire_at_expiry = matches!(change, ConcurrentChange::RetirementAtExpiry);
     let change = std::cell::RefCell::new(Some({
         let reports = reports.clone();
         move || match change {
             ConcurrentChange::Retirement => {
                 reports.replace_generations(&table("g1"), table("g2")).unwrap();
+            }
+            ConcurrentChange::RetirementAtExpiry => {
+                advance_comparison_past_deadline();
+                AFTER_COMPARISON_EXPIRY_REVALIDATION.with(|hook| {
+                    hook.replace(Some(Box::new(move || reports.replace_generations(&table("g1"), table("g2")).unwrap())));
+                });
             }
             ConcurrentChange::Observation => {
                 reports.state_with_context("u1", output_values(json!("12@0")), false, &ordered(12));
@@ -194,6 +202,9 @@ async fn compare_with_concurrent_change(change: ConcurrentChange) -> (usize, Vec
         &reports.observation(&RequestContext::default()),
     );
     let apply = worker.decide(&link.handle(), &target, requests, &proving).await.unwrap();
+    if retire_at_expiry {
+        assert!(!reports.context_is_current(Some(&target), &context), "the expiry hook did not retire the mapping");
+    }
     let written = worker.write_values(&link.handle(), &target, apply).await.unwrap();
     (written, reports.take().answer_errors)
 }
@@ -216,6 +227,14 @@ async fn endpoint_comparison_refuses_a_mapping_retired_during_comparison() {
     assert_eq!(errors[0].reason, Reason::Refused);
     assert_eq!(errors[0].error, "the request mapping was retired");
     assert_eq!(errors[0].context.request_id(), Some("a".repeat(64).as_str()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn endpoint_comparison_expiry_and_retirement_emit_one_terminal_error() {
+    let (written, errors) = compare_with_concurrent_change(ConcurrentChange::RetirementAtExpiry).await;
+    assert_eq!(written, 0);
+    let errors: Vec<_> = errors.iter().map(|error| (error.context.request_id(), error.reason)).collect();
+    assert_eq!(errors, [(Some("a".repeat(64).as_str()), Reason::Superseded)], "the request ID must get exactly one terminal Error");
 }
 
 #[tokio::test]
@@ -336,28 +355,27 @@ async fn endpoint_comparison_does_not_retry_after_the_deadline() {
     assert_eq!(errors[0].context.request_id(), Some("a".repeat(64).as_str()));
 }
 
-#[tokio::test(start_paused = true)]
-async fn endpoint_comparison_rejects_a_result_that_finishes_after_the_deadline() {
+fn advance_comparison_past_deadline() {
     struct Noop;
     impl std::task::Wake for Noop {
         fn wake(self: Arc<Self>) {}
     }
 
+    let elapsed = DriverInfo::default().timing.operation + Duration::from_secs(1);
+    let mut advance = std::pin::pin!(tokio::time::advance(elapsed));
+    let waker = std::task::Waker::from(Arc::new(Noop));
+    // The first poll advances time before yielding, inside this comparison pass.
+    assert!(advance.as_mut().poll(&mut std::task::Context::from_waker(&waker)).is_pending());
+}
+
+#[tokio::test(start_paused = true)]
+async fn endpoint_comparison_rejects_a_result_that_finishes_after_the_deadline() {
     let mailbox = Mailbox::new();
     let reports = Reports::new();
     mailbox.bind_reports(&reports);
     mailbox.post_state(output_request_with_id(Conflict::RequestWins), false);
     mailbox.connected();
-    let driver = EndpointDriver {
-        during_comparison: Some(Box::new(|| {
-            let elapsed = DriverInfo::default().timing.operation + Duration::from_secs(1);
-            let mut advance = std::pin::pin!(tokio::time::advance(elapsed));
-            let waker = std::task::Waker::from(Arc::new(Noop));
-            // The first poll advances time before yielding, inside this comparison pass.
-            assert!(advance.as_mut().poll(&mut std::task::Context::from_waker(&waker)).is_pending());
-        })),
-        ..EndpointDriver::default()
-    };
+    let driver = EndpointDriver { during_comparison: Some(Box::new(advance_comparison_past_deadline)), ..EndpointDriver::default() };
     let apply = tokio::time::timeout(Duration::from_secs(20), decide(driver, mailbox, reports.clone(), None, json!({"output":"10@0"})))
         .await
         .expect("comparison did not finish after its deadline");

@@ -1478,6 +1478,16 @@ impl Mailbox {
     /// dropped leaves the in-flight set, and one past its deadline is counted (review C8: the
     /// worker applied its private copy of a request retracted meanwhile). Never waits.
     pub fn revalidate(&self, values: Vec<StateValue>) -> Vec<StateValue> {
+        self.revalidate_retaining(values, |_| true)
+    }
+
+    /// Claim the still-valid checked values for comparison expiry and leave unchecked values in
+    /// flight. The claim removes those checked values under the same lock that validates them.
+    pub(crate) fn claim_comparison_expired(&self, values: Vec<StateValue>) -> (Vec<StateValue>, Vec<StateValue>) {
+        self.revalidate_retaining(values, |value| !value.check.any()).into_iter().partition(|value| value.check.any())
+    }
+
+    fn revalidate_retaining(&self, values: Vec<StateValue>, retain: impl Fn(&StateValue) -> bool) -> Vec<StateValue> {
         let now = Instant::now();
         let (kept, dropped) = {
             let mut inner = self.locked();
@@ -1513,7 +1523,7 @@ impl Mailbox {
                     dropped += 1;
                 }
             }
-            inner.in_flight.retain(|v| kept.contains(v));
+            inner.in_flight.retain(|v| retain(v) && kept.contains(v));
             (kept, dropped)
         };
         if dropped > 0 {
