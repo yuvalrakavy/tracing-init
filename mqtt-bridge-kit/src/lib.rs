@@ -91,8 +91,8 @@ pub use buffering::BufferLimits;
 pub use completion::CommandCompletion;
 pub use config::TimingOverrides;
 pub use driver::{
-    AnswerObserver, CommandCall, CommandClass, CommandSpec, DeviceDriver, DriverInfo, FailureClass, Feedback, LinkError, OpError,
-    PropertyFailure, PropertyMap, Scope, TargetState, Timing, Value, Writes,
+    default_state_values_equal, AnswerObserver, AssumePolicy, CommandCall, CommandClass, CommandSpec, DeviceDriver, DriverInfo,
+    FailureClass, Feedback, LinkError, OpError, PropertyFailure, PropertyMap, Scope, TargetState, Timing, Value, Writes,
 };
 pub use generations::{ContextualState, FieldOrder, RequestContext, RequestKind, RequestPolicy, TargetGenerations};
 pub use host::{DeviceConfig, FactoryError, Host};

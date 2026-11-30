@@ -92,6 +92,21 @@ lost link, never a hang.
 | `configure(target, config)` | when a `Config` intent arrives or is retracted (`none`) | accept the setup | ok or an error class |
 | `probe()` | for drivers with `writes: unacknowledged`: idle and while busy | prove the device is alive (Lutron's `DLMON`) | ok or `LinkError`; defaults to a read. `Unsupported` proves nothing: from an unacknowledged driver it is a contract violation (its writes are still taken as proven) |
 
+#### Optional state-value comparison
+
+`DeviceDriver::state_values_equal(target, property, left, right) -> bool` is an
+optional Rust hook. Its default, `default_state_values_equal`, compares JSON
+numbers by numeric value, two integers exactly, and other values exactly. Drivers
+can compare measured endpoints in values that also carry command annotations,
+such as a remembered fade duration. Driver-specific malformed values compare
+unequal. Stdio plugins use the default.
+
+Rows 1 and 4 of the outage conflict rule use the hook to compare current state
+with the request and the pre-outage baseline, respectively. The comparison runs
+under the operation watchdog. The driver must perform it without I/O or mutation.
+Pure request validation precedes comparison, and the runtime revalidates request
+ownership, generation authority and expiry before using the result.
+
 ### 4.2 The link context
 
 - `ctx.report.state(target, values, assumed?)`: observed or assumed state, from an operation or a
@@ -169,7 +184,13 @@ capped queue whose overflow is counted and logged once per episode.
   `"assumed": true` unless the driver reports otherwise.
 - **`commands`:** each with a class: `momentary`, `read` (coalesced; dropped while down), or
   `with_reply`. `refresh` (a `read_state`) and `assume` (set the assumed state without calling the
-  driver) are standard and handled by the runtime.
+  driver) are standard and handled by the runtime. `Bridge::assume_policy` and
+  `Host::assume_policy` can select `ConfiguredAssumed`, which requires a target
+  Config that the driver has accepted and that explicitly sets `"feedback": "assumed"`.
+  Admission uses the accepted Config at that moment. Rejected replacements
+  preserve the accepted Config, and withdrawals take effect upon acceptance.
+  The default `Unrestricted` policy admits unconfigured unfenced targets.
+  Generation-fenced devices refuse `assume` under either policy.
 - **`timing`:** defaults for connect, operation, retry pacing, the outage WARN threshold (30 s), the poll
   interval, and the probe interval and deadline. Each can be overridden on the command line.
 - **No restore in R1.** Restoring a one-way device that comes back dark (DMX, DALI) from the
@@ -288,9 +309,10 @@ Source contract and caller/test enumeration: [optional request lifetime limit](2
     keeps its report. Written values are never published as `State`: the device may have clamped
     them. A snapshot already taken is not changed by a later write.
   - **Current values:** for a target with assumed feedback, the model's (what the bridge
-    believes); otherwise the proving read's, and a target it did not give (a device read one
-    address at a time answers a read of all `Unsupported`) is read on its own. After the conflict
-    read's wait, a value retracted, replaced or past its deadline meanwhile is dropped.
+    believes). With observed feedback, the runtime resolves the fields present in the proving
+    read against the current model. If that read omits the target, the runtime reads the target
+    on its own. After a conflict read or state comparison, the runtime drops values that were
+    retracted, replaced, expired or retired in the meantime.
   - **The rule's rows, the first that holds deciding:** (1) the current value known and the
     requested one: satisfied; (2) no "before" value (a first install): applied, the current value
     known or not — nothing can have changed; (3) the current value unknown: under `DeviceWins` not

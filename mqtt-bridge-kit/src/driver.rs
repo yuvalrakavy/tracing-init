@@ -18,6 +18,29 @@ use crate::link::LinkContext;
 /// Property values by name: a target's state, or the values of one atomic write.
 pub type PropertyMap = serde_json::Map<String, Value>;
 
+/// Compare JSON numbers by numeric value and other values exactly.
+/// Two integers compare exactly. Driver overrides can delegate here for ordinary properties.
+pub fn default_state_values_equal(left: &Value, right: &Value) -> bool {
+    let integer = |value: &serde_json::Number| value.as_i64().map(i128::from).or_else(|| value.as_u64().map(i128::from));
+    match (left, right) {
+        (Value::Number(left), Value::Number(right)) => match (integer(left), integer(right)) {
+            (Some(left), Some(right)) => left == right,
+            _ => left == right || left.as_f64().zip(right.as_f64()).is_some_and(|(left, right)| left == right),
+        },
+        _ => left == right,
+    }
+}
+
+/// Admission policy for the standard, metadata-only `assume` command.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AssumePolicy {
+    /// Allow assumptions for any unfenced target, including unconfigured targets.
+    #[default]
+    Unrestricted,
+    /// Require a target Config accepted by the driver that explicitly sets assumed feedback.
+    ConfiguredAssumed,
+}
+
 /// What the runtime asks the driver to read (`read_state`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
@@ -357,6 +380,18 @@ pub trait DeviceDriver: Send + 'static {
     /// Install independently owned request coverage, captured once at construction.
     fn answer_observer(&self) -> Option<Box<dyn AnswerObserver>> {
         None
+    }
+
+    /// Compare two values of a target property during outage resolution. The runtime
+    /// uses this to recognize an already-satisfied request and to detect changes
+    /// since the pre-outage observation. For example, a measured endpoint can be
+    /// equal even when its command-duration annotation differs.
+    ///
+    /// The comparison is pure and quick and runs under the operation watchdog.
+    /// Return false for malformed driver-specific values. Delegate ordinary
+    /// properties to [`default_state_values_equal`].
+    fn state_values_equal(&self, _target: &str, _property: &str, left: &Value, right: &Value) -> bool {
+        default_state_values_equal(left, right)
     }
 
     /// Original inventory mapping versions, captured once alongside [`Self::info`].

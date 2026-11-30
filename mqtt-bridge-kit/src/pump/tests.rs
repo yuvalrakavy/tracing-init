@@ -168,6 +168,7 @@ fn mqtt_side_through(relay: &Relay, timing: MqttTiming, stop: tokio::sync::watch
         request_queue_bytes: None,
         packet_limits: false,
         strict_json: false,
+        assume_policy: crate::AssumePolicy::default(),
         version: "test".into(),
         outage: Arc::new(BrokerOutage::new(timing.warn_after, timing.stable_after)),
         enqueued: std::sync::atomic::AtomicU64::new(0),
@@ -177,6 +178,7 @@ fn mqtt_side_through(relay: &Relay, timing: MqttTiming, stop: tokio::sync::watch
     let device = Arc::new(crate::session::Device {
         topics: topics.clone(),
         commands: Vec::new().into(),
+        assume_policy: crate::AssumePolicy::default(),
         mailbox: crate::mailbox::Mailbox::new(),
         reports: crate::reports::Reports::with_ready(ready),
         tag: None,

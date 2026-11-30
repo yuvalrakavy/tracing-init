@@ -737,3 +737,4 @@ fn a_device_that_drops_right_after_its_catch_up_is_one_outage() {
 }
 
 mod answers;
+mod endpoint_comparison;

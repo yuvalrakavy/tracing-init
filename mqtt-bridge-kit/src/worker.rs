@@ -183,8 +183,13 @@ fn batch_context(original: &RequestContext, values: &[StateValue]) -> RequestCon
 ///    `RequestWins` applied;
 /// 4. changed since before → `DeviceWins` supersedes, `RequestWins` applies;
 /// 5. otherwise → applied.
-pub(crate) fn resolve(value: &StateValue, current: Option<&Value>, before: Option<&Value>) -> Resolution {
-    if current.is_some_and(|current| same_value(current, &value.value)) {
+#[cfg(test)]
+fn resolve(value: &StateValue, current: Option<&Value>, before: Option<&Value>) -> Resolution {
+    resolve_by(value, current, before, crate::default_state_values_equal)
+}
+
+fn resolve_by(value: &StateValue, current: Option<&Value>, before: Option<&Value>, equal: impl Fn(&Value, &Value) -> bool) -> Resolution {
+    if current.is_some_and(|current| equal(current, &value.value)) {
         return Resolution::Satisfied;
     }
     let Some(before) = before else {
@@ -196,31 +201,13 @@ pub(crate) fn resolve(value: &StateValue, current: Option<&Value>, before: Optio
             Conflict::RequestWins => Resolution::Apply,
         };
     };
-    if same_value(before, current) {
+    if equal(before, current) {
         return Resolution::Apply;
     }
     match value.conflict {
         Conflict::DeviceWins => Resolution::Superseded,
         Conflict::RequestWins => Resolution::Apply,
     }
-}
-
-/// Whether two JSON values are the same value: numbers by value — `24` and `24.0` are one, as a
-/// device may report what was asked written another way — the rest as written. Two integers
-/// compare exactly; only a float goes through `f64`.
-fn same_value(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Number(x), Value::Number(y)) => match (integer(x), integer(y)) {
-            (Some(x), Some(y)) => x == y,
-            _ => x == y || x.as_f64().zip(y.as_f64()).is_some_and(|(x, y)| x == y),
-        },
-        _ => a == b,
-    }
-}
-
-/// A JSON integer, exactly.
-fn integer(n: &serde_json::Number) -> Option<i128> {
-    n.as_i64().map(i128::from).or_else(|| n.as_u64().map(i128::from))
 }
 
 /// Values by target and property, for the conflict rule.
@@ -1070,14 +1057,29 @@ impl<D: DeviceDriver> Worker<D> {
         } else {
             evidence.and_then(|(context, fields)| self.reports.winning_values(target, context, fields))
         };
+        // Arm the watchdog before calling the synchronous driver hook.
+        let comparison = async {
+            let mut decisions = BTreeMap::new();
+            for value in &values {
+                let decision = if value.check.any() {
+                    resolve_by(value, current.as_ref().and_then(|c| c.get(&value.property)), befores.of(value), |left, right| {
+                        self.driver.state_values_equal(&value.target, &value.property, left, right)
+                    })
+                } else {
+                    // A live value, taken with a checked one, is applied as it is.
+                    Resolution::Apply
+                };
+                decisions.insert(value.property.clone(), decision);
+            }
+            Ok(decisions)
+        };
+        let decisions = op(handle, timing.operation, "compare_state", comparison).await.map_err(link_error)?;
+        // Another thread may change request ownership while the hook runs. Revalidate
+        // every outcome, including satisfied requests, so expiry is accounted for.
+        let values = self.mailbox.revalidate(values);
         let (mut apply, mut superseded, mut unknown, mut satisfied) = (Vec::new(), Vec::new(), Vec::new(), 0);
         for value in values {
-            if !value.check.any() {
-                // A live value, taken with a checked one: applied as it is (review MINOR 3).
-                apply.push(value);
-                continue;
-            }
-            match resolve(&value, current.as_ref().and_then(|c| c.get(&value.property)), befores.of(&value)) {
+            match decisions[&value.property] {
                 Resolution::Apply => apply.push(value),
                 Resolution::Satisfied => satisfied += 1,
                 Resolution::Superseded => superseded.push(value),

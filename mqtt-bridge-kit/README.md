@@ -302,6 +302,21 @@ Details the runtime fixes (spec §5.1), which the lanes' payloads rely on:
 - JSON Schemas for each lane's payload are in [`../schemas`](../schemas); the conformance suite
   checks every publish against them.
 
+### Restricting metadata-only assumptions
+
+The standard `assume` command updates State without calling the driver. With the
+default `AssumePolicy::Unrestricted`, an unfenced target can receive `assume`
+even without a Config. Set `.assume_policy(AssumePolicy::ConfiguredAssumed)` on a
+`Bridge` or `Host` to require a target Config that the driver has accepted and
+that explicitly sets `"feedback": "assumed"`. The runtime checks the accepted
+Config when admitting the command. A rejected replacement leaves the accepted
+Config in effect. A queued withdrawal takes effect when the driver accepts it.
+Generation-fenced devices refuse `assume` under either policy.
+
+A mixed-feedback bridge such as Lutron can use this policy for its contact closure
+outputs and get observed levels and LEDs from hardware reports. The driver
+validates that the configured feedback matches the target kind.
+
 ### Optional request lifetime limit
 
 `Bridge::request_lifetime_limit(Duration)` and `Host::request_lifetime_limit(Duration)`
@@ -542,6 +557,22 @@ the helper spawners (`spawn`, `spawn_transient`), `link_lost`, `blocking` (a syn
 the deadline), `read_back` (the previous run's retained `State`) and `handle()`, a cloneable
 `LinkHandle` to keep for later operations. `Bridge` is the builder `main` uses; `Running` is a bridge
 started in-process (`Bridge::start`), for tests and embedders.
+
+## State equality with command annotations
+
+`DeviceDriver::state_values_equal(target, property, left, right)` optionally
+defines endpoint equality for outage resolution. The runtime uses it to recognize
+an already-satisfied request and to compare current state with its pre-outage
+baseline. For example, when an output value carries both a measured level and a
+remembered fade duration, a driver can compare the measured level. Return false
+for malformed driver-specific values.
+
+The default, exported as `default_state_values_equal`, compares JSON numbers by
+numeric value, compares two integers exactly, and compares other values exactly.
+Rust drivers use this default unless they override the hook. Stdio plugins use
+the default. The hook runs under the operation watchdog and must be pure and
+quick. Request validation runs first. The runtime rechecks original request
+ownership, mapping authority and expiry before using the comparison results.
 
 ## Controllers whose target mappings can change
 

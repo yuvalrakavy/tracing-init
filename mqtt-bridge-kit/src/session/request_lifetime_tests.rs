@@ -6,6 +6,7 @@ fn device(limit: Option<Duration>) -> Device {
     Device {
         topics: Topics::new("T", "limited").unwrap(),
         commands: Vec::new().into(),
+        assume_policy: crate::AssumePolicy::default(),
         mailbox: Mailbox::new(),
         reports: Reports::new(),
         tag: None,

@@ -37,6 +37,62 @@ fn builtin_assume_preserves_the_incoming_cause() {
 }
 
 #[test]
+fn restricted_assume_requires_an_accepted_assumed_feedback_config() {
+    use serde_json::json;
+
+    let mut device = metadata_device();
+    device.assume_policy = crate::AssumePolicy::ConfiguredAssumed;
+    device.mailbox.connected();
+    let topic = device.topics.command();
+    let mut closed = true;
+    let mut check_assume = |admitted, stage| {
+        let payload = json!({"target":"t1", "command":"assume", "closed":closed}).to_string();
+        let publish = Publish::new(topic.clone(), QoS::AtLeastOnce, payload, None);
+        route(&device, &topic, &publish, Instant::now());
+        let reported = device.reports.take();
+        assert_eq!(reported.states.len(), usize::from(admitted), "{stage}");
+        if admitted {
+            assert!(reported.answer_errors.is_empty(), "{stage}");
+            closed = !closed;
+        } else {
+            assert_eq!(reported.answer_errors.len(), 1, "{stage}");
+            assert_eq!(reported.answer_errors[0].reason, Reason::Refused, "{stage}");
+        }
+    };
+    let take_config = || assert!(matches!(device.mailbox.try_take(), Some(crate::mailbox::Work::Configure { .. })));
+    let assumed = json!({"feedback":"assumed"});
+    check_assume(false, "unknown target");
+    device.mailbox.post_config("t1", Some(assumed.clone()));
+    check_assume(false, "queued Config");
+    take_config();
+    check_assume(false, "Config in flight");
+    device.mailbox.failed();
+    check_assume(false, "rejected Config");
+    device.mailbox.post_config("t1", Some(assumed.clone()));
+    take_config();
+    device.mailbox.configured("t1", Some(&assumed));
+    check_assume(true, "accepted assumed feedback");
+
+    let observed = json!({"feedback":"observed"});
+    device.mailbox.post_config("t1", Some(observed.clone()));
+    take_config();
+    device.mailbox.failed();
+    check_assume(true, "rejected replacement preserves the accepted Config");
+    device.mailbox.post_config("t1", None);
+    check_assume(true, "queued withdrawal preserves the accepted Config");
+    take_config();
+    device.mailbox.configured("t1", None);
+    check_assume(false, "accepted withdrawal");
+
+    for config in [observed, json!({})] {
+        device.mailbox.post_config("t1", Some(config.clone()));
+        take_config();
+        device.mailbox.configured("t1", Some(&config));
+        check_assume(false, "accepted Config without explicit assumed feedback");
+    }
+}
+
+#[test]
 fn an_original_trace_survives_the_request_queue_and_output_seal() {
     let trace = "00-112233445566778899aabbccddeeff00-1234567890abcdef-01";
     let properties = PublishProperties {
@@ -167,6 +223,7 @@ fn rig_with_options(port: u16, buffers: Option<Arc<crate::buffering::Buffers>>, 
         request_queue_bytes: None,
         packet_limits,
         strict_json: false,
+        assume_policy: crate::AssumePolicy::default(),
         version: "test".into(),
         outage: Arc::new(BrokerOutage::new(Duration::from_secs(30), Duration::from_secs(5))),
         enqueued: std::sync::atomic::AtomicU64::new(0),
@@ -176,6 +233,7 @@ fn rig_with_options(port: u16, buffers: Option<Arc<crate::buffering::Buffers>>, 
     let device = Arc::new(Device {
         topics,
         commands: Vec::new().into(),
+        assume_policy: crate::AssumePolicy::default(),
         mailbox: Mailbox::new(),
         reports: Reports::with_buffers(ready, buffers),
         tag: None,
@@ -193,6 +251,7 @@ fn metadata_device() -> Device {
         topics: Topics::new("Meta", "i").unwrap(),
         commands: vec![crate::CommandSpec::new("pulse", CommandClass::Momentary), crate::CommandSpec::new("inspect", CommandClass::Read)]
             .into(),
+        assume_policy: crate::AssumePolicy::default(),
         mailbox: Mailbox::new(),
         reports: Reports::new(),
         tag: None,
@@ -655,6 +714,7 @@ async fn the_rotation_turns_quanta_round_robin_over_sealed_batches() {
     let second = Arc::new(Device {
         topics: Topics::new("T", "second").expect("topics"),
         commands: Vec::new().into(),
+        assume_policy: crate::AssumePolicy::default(),
         mailbox: Mailbox::new(),
         reports: Reports::with_ready(shared.ready.clone()),
         tag: None,

@@ -1,0 +1,212 @@
+use std::sync::mpsc::sync_channel;
+
+use super::*;
+
+struct EndpointDriver {
+    clock: Arc<OpClock>,
+    during_comparison: Option<Box<dyn Fn() + Send>>,
+}
+
+impl Default for EndpointDriver {
+    fn default() -> Self {
+        Self { clock: Arc::new(OpClock::new()), during_comparison: None }
+    }
+}
+
+impl DeviceDriver for EndpointDriver {
+    fn info(&self) -> DriverInfo {
+        DriverInfo::default()
+    }
+
+    fn state_values_equal(&self, target: &str, property: &str, left: &Value, right: &Value) -> bool {
+        assert!(self.clock.deadline().is_some(), "comparison ran outside the operation watchdog");
+        assert_eq!((target, property), ("u1", "output"));
+        if let Some(action) = &self.during_comparison {
+            action();
+        }
+        let endpoint = |value: &Value| -> Option<u32> {
+            let (level, duration) = value.as_str()?.split_once('@')?;
+            let level = level.parse::<u32>().ok()?;
+            duration.parse::<u32>().ok()?;
+            (level <= 100).then_some(level)
+        };
+        endpoint(left).zip(endpoint(right)).is_some_and(|(left, right)| left == right)
+    }
+
+    async fn connect(&mut self, _: &mut LinkContext) -> Result<(), LinkError> {
+        Ok(())
+    }
+    async fn disconnect(&mut self) {}
+    async fn read_state(&mut self, _: Scope) -> Result<Vec<crate::TargetState>, OpError> {
+        panic!("the proving observation should satisfy the conflict read")
+    }
+    async fn apply(&mut self, _: &str, _: &PropertyMap) -> Result<(), OpError> {
+        Ok(())
+    }
+    async fn execute(&mut self, _: Option<&str>, _: &crate::CommandCall) -> Result<Option<Value>, OpError> {
+        Ok(None)
+    }
+    async fn configure(&mut self, _: &str, _: Option<&Value>) -> Result<(), OpError> {
+        Ok(())
+    }
+}
+
+fn output_request(wanted: &str, conflict: Conflict) -> StateValue {
+    StateValue { property: "output".into(), ..request(json!(wanted), conflict) }
+}
+
+async fn decide(
+    driver: EndpointDriver,
+    mailbox: Arc<Mailbox>,
+    reports: Arc<Reports>,
+    before: Option<Value>,
+    current: Value,
+) -> Vec<StateValue> {
+    let Work::Apply { target, values } = mailbox.try_take().unwrap() else { panic!("expected held apply") };
+    assert!(values.iter().all(|value| value.check.held));
+    let clock = driver.clock.clone();
+    let mut worker = Worker::new(driver, DriverInfo::default(), "i", mailbox, reports.clone());
+    worker.clock = clock.clone();
+    worker.before = before.map(|value| (Instant::now(), [(target.clone(), value.as_object().unwrap().clone())].into()));
+    let proving = worker.fold(
+        vec![ContextualState::new(crate::TargetState::new(&target, current.as_object().unwrap().clone()), RequestContext::default())],
+        &reports.observation(&RequestContext::default()),
+    );
+    let ctx = LinkContext::new(1, "i", reports, Arc::new(Abandoned::default()), clock.clone());
+    let apply = worker.decide(&ctx.handle(), &target, values, &proving).await.unwrap();
+    assert!(clock.deadline().is_none(), "completed comparison left its watchdog armed");
+    apply
+}
+
+async fn endpoint_decision(before: Option<&str>, current: &str, wanted: &str, conflict: Conflict) -> (usize, usize) {
+    let mailbox = Mailbox::new();
+    let reports = Reports::new();
+    mailbox.bind_reports(&reports);
+    mailbox.post_state(output_request(wanted, conflict), false);
+    mailbox.connected();
+    let apply =
+        decide(EndpointDriver::default(), mailbox, reports.clone(), before.map(|value| json!({"output":value})), json!({"output":current}))
+            .await;
+    (apply.len(), reports.take().answer_errors.len())
+}
+
+#[tokio::test]
+async fn endpoint_comparison_satisfies_same_level_with_different_annotation() {
+    for conflict in [Conflict::DeviceWins, Conflict::RequestWins] {
+        assert_eq!(endpoint_decision(Some("10@0"), "37@1", "37@8", conflict).await, (0, 0));
+    }
+}
+
+#[tokio::test]
+async fn endpoint_comparison_ignores_annotation_when_detecting_outage_changes() {
+    assert_eq!(endpoint_decision(Some("10@2"), "10@0", "37@8", Conflict::DeviceWins).await, (1, 0));
+    assert_eq!(endpoint_decision(Some("10@2"), "12@0", "37@8", Conflict::DeviceWins).await, (0, 1));
+    assert_eq!(endpoint_decision(Some("10@2"), "12@0", "37@8", Conflict::RequestWins).await, (1, 0));
+    assert_eq!(endpoint_decision(None, "10@0", "37@8", Conflict::DeviceWins).await, (1, 0));
+    assert_eq!(endpoint_decision(Some("10@2"), "malformed", "malformed", Conflict::DeviceWins).await, (0, 1));
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Mutation {
+    Retract,
+    Replace,
+    Expire,
+}
+
+#[tokio::test]
+async fn endpoint_comparison_revalidates_after_cancellation_replacement_and_expiry() {
+    let original_id = "a".repeat(64);
+    let replacement_id = "b".repeat(64);
+    let context = |id| RequestContext::default().with_request_id(Some(id)).unwrap();
+    for mutation in [Mutation::Retract, Mutation::Replace, Mutation::Expire] {
+        for current in ["12@0", "37@0"] {
+            let mailbox = Mailbox::new();
+            let reports = Reports::new();
+            mailbox.bind_reports(&reports);
+            let deadline = matches!(mutation, Mutation::Expire).then(|| Instant::now() + Duration::from_secs(1));
+            let value = StateValue { deadline, context: context(&original_id), ..output_request("37@8", Conflict::DeviceWins) };
+            let unknown = StateValue { property: "unknown".into(), ..value.clone() };
+            mailbox.post_target(vec![value.clone(), unknown.clone()]);
+            mailbox.connected();
+
+            let (entered_tx, entered_rx) = sync_channel(1);
+            let (done_tx, done_rx) = sync_channel(1);
+            let other_mailbox = mailbox.clone();
+            let replacement_context = context(&replacement_id);
+            let thread = std::thread::spawn(move || {
+                entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                match mutation {
+                    Mutation::Retract => {
+                        for original in [value, unknown] {
+                            other_mailbox.retract_with_context("u1", &original.property, &original.context).unwrap();
+                        }
+                    }
+                    Mutation::Replace => {
+                        other_mailbox.post_target(
+                            [value, unknown]
+                                .into_iter()
+                                .map(|original| StateValue { value: json!("42@0"), context: replacement_context.clone(), ..original })
+                                .collect(),
+                        );
+                    }
+                    Mutation::Expire => {
+                        let elapsed = deadline.unwrap() + Duration::from_millis(1);
+                        std::thread::sleep(elapsed.saturating_duration_since(Instant::now()));
+                    }
+                }
+                done_tx.send(()).unwrap();
+            });
+            // The callback may run twice for the first field. The missing second
+            // field must also be revalidated even though it never calls the hook.
+            let signal = std::cell::RefCell::new(Some(entered_tx));
+            let driver = EndpointDriver {
+                during_comparison: Some(Box::new(move || {
+                    if let Some(entered) = signal.take() {
+                        entered.send(()).unwrap();
+                        done_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                    }
+                })),
+                ..EndpointDriver::default()
+            };
+            let apply = decide(
+                driver,
+                mailbox.clone(),
+                reports.clone(),
+                Some(json!({"output":"10@0", "unknown":"10@0"})),
+                json!({"output":current}),
+            )
+            .await;
+            thread.join().unwrap();
+            assert!(apply.is_empty(), "{mutation:?}, {current}: obsolete request applied");
+            let errors = reports.take().answer_errors;
+            let (expected_reason, expected_message) = match mutation {
+                Mutation::Retract => {
+                    assert!(errors.is_empty());
+                    continue;
+                }
+                Mutation::Replace => (Reason::Superseded, "a newer request replaced this value"),
+                Mutation::Expire => {
+                    assert_eq!(mailbox.take_expired(), 2, "expired request lost accounting");
+                    (Reason::Refused, "request expired or mapping retired before apply")
+                }
+            };
+            assert_eq!(errors.len(), 2, "{mutation:?}, {current}: wrong number of terminal Errors");
+            for error in errors {
+                assert_eq!(error.reason, expected_reason);
+                assert_eq!(error.error, expected_message);
+                assert_eq!(error.context.request_id(), Some(original_id.as_str()));
+            }
+        }
+    }
+}
+
+#[test]
+fn endpoint_comparison_default_preserves_numeric_and_exact_value_semantics() {
+    use crate::default_state_values_equal as equal;
+    assert!(equal(&json!(24), &json!(24.0)));
+    assert!(!equal(&json!(9_007_199_254_740_992_u64), &json!(9_007_199_254_740_993_u64)));
+    assert!(!equal(&json!("37@1"), &json!("37@8")));
+    assert!(!equal(&json!(false), &json!(0)));
+    assert!(equal(&json!({"a":[1,true]}), &json!({"a":[1,true]})));
+    assert!(!equal(&json!({"a":[1,true]}), &json!({"a":[1.0,true]})));
+}

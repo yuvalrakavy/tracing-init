@@ -124,6 +124,16 @@ fn info() -> DriverInfo {
   an operator can tune a slow controller without a rebuild. Choose bounds from the device's worst
   case, not its typical one: they decide when a slow answer becomes a lost link.
 
+### Restricting the standard `assume` command
+
+If only some configured targets may have assumed state, select
+`.assume_policy(mqtt_bridge_kit::AssumePolicy::ConfiguredAssumed)` on the `Bridge`
+or `Host` builder. It requires a Config that the driver has accepted with
+explicit `"feedback": "assumed"`. Validate the Config's feedback against the
+target kind in your driver. The default `Unrestricted` policy admits `assume`
+for unconfigured targets on unfenced devices. Under either policy, `assume`
+updates State without calling `apply` or `execute`.
+
 ## 4. The driver, and its one open connection
 
 ```rust
@@ -349,6 +359,17 @@ fn parse_lamp(text: &str) -> Result<TargetState, OpError> {
 That is **`OpError::Unusable`**, and it is not a reason to reconnect: the runtime publishes an `Error`
 once and passes the request over. (Reconnecting for an unreadable answer was a hot loop in the bridges
 this runtime replaced.) Reserve `Link` for the connection failing.
+
+### When state carries a command annotation
+
+If a state value encodes a measured level and a remembered fade duration, the
+measured level determines whether the physical device changed during an outage.
+Override the pure `state_values_equal(target, property, left, right)` hook for
+that property. Decode both values, compare their endpoints, and return false for
+malformed values. Delegate ordinary properties to `default_state_values_equal`.
+The runtime uses the hook for the already-satisfied check and for the comparison
+with pre-outage state, under the operation watchdog. The tutorial lamp uses the
+default numeric comparison for its levels.
 
 ## 7. `apply`, and `Partial`
 

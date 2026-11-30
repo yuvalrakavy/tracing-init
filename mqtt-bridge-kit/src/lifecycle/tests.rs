@@ -22,6 +22,7 @@ fn dynamic_routing_and_terminal_refusals_keep_the_ingress_cause() {
         let device = Arc::new(Device {
             topics: topics.clone(),
             commands: Vec::new().into(),
+            assume_policy: crate::AssumePolicy::default(),
             mailbox: Mailbox::new(),
             reports: Reports::new(),
             tag: Some("host".into()),
@@ -88,6 +89,7 @@ fn session_part() -> Arc<session::Shared> {
         request_queue_bytes: None,
         packet_limits: false,
         strict_json: false,
+        assume_policy: crate::AssumePolicy::default(),
         version: "kind test".into(),
         outage: Arc::new(crate::pump::BrokerOutage::new(Duration::from_secs(30), Duration::from_secs(5))),
         enqueued: std::sync::atomic::AtomicU64::new(0),
@@ -128,6 +130,7 @@ fn a_retired_runtimes_answers_go_to_the_outbox() {
         Arc::new(Device {
             topics: Topics::new("T", "Lamp").expect("topics"),
             commands: Vec::new().into(),
+            assume_policy: crate::AssumePolicy::default(),
             mailbox: Mailbox::new(),
             reports: Reports::with_ready(shared.ready.clone()),
             tag: Some("host".into()),
@@ -358,6 +361,7 @@ fn r1_no_worker_ingress_publishes_no_answer_state() {
         let device = Arc::new(Device {
             topics: topics.clone(),
             commands: Vec::new().into(),
+            assume_policy: crate::AssumePolicy::default(),
             mailbox: Mailbox::new(),
             reports: Reports::new(),
             tag: Some("host".into()),
