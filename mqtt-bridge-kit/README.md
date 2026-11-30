@@ -578,7 +578,9 @@ authority and expiry. It compares again if a checked field's winning value
 changes during comparison. If the comparison misses its deadline, checked
 requests end with a `Superseded` Error.
 
-The comparison budget belongs to one connection. If the link drops during comparison, the value is requeued with other in-flight requests and remains subject to its own expiry.
+The comparison budget belongs to one connection. If the link drops during comparison, the value is requeued with other in-flight requests; a comparison after reconnect gets a fresh budget, so a request without an expiry is bounded only by how often the link drops during its comparison.
+Comparison expiry ends each checked field once with `Superseded`; a target-level request whose fields share one request ID can therefore receive one Error per checked field, and a retraction that wins first ends it silently, as anywhere else.
+Limit: a mapping retired in the instant after comparison expiry can add a second terminal Error for an unchecked field batched with the checked one, and a retraction in that same instant can leave a timed-out assumption published until the next report replaces it.
 A newer report with a value equal under JSON `Value` equality leaves the earlier representation stored, so a comparator that distinguishes values such as signed zero sees that earlier representation.
 
 ## Controllers whose target mappings can change

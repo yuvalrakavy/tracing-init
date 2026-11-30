@@ -392,7 +392,9 @@ pub trait DeviceDriver: Send + 'static {
     /// outside the operation clock. The returned comparator runs inside it and
     /// can run again if the winning observation changes. If the comparison
     /// misses its deadline, checked requests end with a `Superseded` Error.
-    /// The comparison budget belongs to one connection. If the link drops during comparison, the value is requeued with other in-flight requests and remains subject to its own expiry.
+    /// The comparison budget belongs to one connection: after a reconnect a requeued value gets a fresh budget, bounded by its own expiry if it has one.
+    /// Comparison expiry ends each checked field once with `Superseded` (one Error per checked field of a target-level request).
+    /// Limit: a mapping retired in the instant after comparison expiry can add a second terminal Error for an unchecked field batched with it, and a retraction in that instant can leave a timed-out assumption published until the next report (README, "State equality with command annotations").
     /// A newer report with a value equal under JSON `Value` equality leaves the earlier representation stored, so a comparator that distinguishes values such as signed zero sees that earlier representation.
     /// Return false for malformed driver-specific values and delegate ordinary
     /// properties to [`default_state_values_equal`].
