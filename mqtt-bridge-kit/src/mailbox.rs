@@ -1348,6 +1348,7 @@ impl Mailbox {
                     let (target, mut values) = inner.take_group(0);
                     *dropped += inner.drop_expired(&mut values, now);
                     if values.is_empty() {
+                        inner.queue_answers();
                         continue;
                     }
                     inner.in_flight = values.clone();

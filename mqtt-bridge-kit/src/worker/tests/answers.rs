@@ -207,6 +207,57 @@ async fn r1_answer_order_and_coverage_across_folds_and_seals() {
 }
 
 #[tokio::test]
+async fn ordered_work_answer_checks_each_owed_requests_authority() {
+    for retire_request in [false, true] {
+        let (mut worker, mailbox, reports) = answer_worker_with_observer(true);
+        let table =
+            |generation: &str| crate::TargetGenerations { instance: "instance".into(), targets: [("u1".into(), generation.into())].into() };
+        let generation = RequestContext::new("g1").unwrap();
+        reports.install_policy(RequestPolicy::Fenced(table("g1")));
+        reports.state_with_context("u1", PropertyMap::new(), false, &generation);
+        let id = "a".repeat(64);
+        mailbox.post_target(vec![StateValue {
+            property: "f1".into(),
+            context: generation.clone().with_request_id(Some(&id)).unwrap(),
+            ..request(json!(10), Conflict::RequestWins)
+        }]);
+        let link = link_context();
+        worker.work(&link.handle(), mailbox.try_take().unwrap()).await.unwrap();
+        let Work::Answer { target, mut authority, answered } = mailbox.try_take().unwrap() else {
+            panic!("expected a quiet-target answer")
+        };
+        assert_eq!(answered["f1"].request_id, id);
+
+        let current = if retire_request {
+            reports.replace_generations(&table("g1"), table("g2")).unwrap();
+            let current = RequestContext::new("g2").unwrap();
+            // Keep the detached per-field obligation while reading under the replacement's authority.
+            authority = reports.observation(&current).authority();
+            current
+        } else {
+            generation
+        };
+        let stamp = |seq| current.clone().with_field_order([("f1".into(), crate::FieldOrder { sample_seq: seq, change_seq: seq })].into());
+        reports.state_with_context("u1", json!({"f1":11}).as_object().unwrap().clone(), false, &stamp(11));
+        worker.driver.read = Ok(vec![ContextualState::new(
+            crate::TargetState::new("u1", json!({"f1":10,"other":1}).as_object().unwrap().clone()),
+            stamp(10),
+        )]);
+        worker.work(&link.handle(), Work::Answer { target, authority, answered }).await.unwrap();
+
+        let values = reports.values_of("u1").unwrap();
+        assert_eq!(values["other"], 1, "the answer read reached the current model");
+        assert_eq!(values["f1"], 11, "the newer field sample wins");
+        let properties = reports.take_sealed().properties;
+        if retire_request {
+            assert!(!properties.contains_key("u1"), "the retired request earned coverage: {properties:?}");
+        } else {
+            assert_eq!(properties["u1"][0].1, format!("{id}/true"), "the newer change overtook the current request's answer");
+        }
+    }
+}
+
+#[tokio::test]
 async fn r1_observer_admission_and_observation_boundaries() {
     for (initial_model, read, covered) in [
         (false, Some(json!({"f1":3})), false),

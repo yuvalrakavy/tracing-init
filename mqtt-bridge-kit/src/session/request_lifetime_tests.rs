@@ -99,7 +99,8 @@ fn request_lifetime_target_does_not_restart_after_session_delay() {
         &Publish::new(topic.clone(), QoS::AtLeastOnce, br#"{"level":40}"#.to_vec(), None),
         Instant::now() - Duration::from_secs(181),
     );
-    assert!(d.mailbox.try_take().is_none(), "dispatch gave an old request a new lifetime");
+    assert!(matches!(d.mailbox.try_take(), Some(Work::Answer { target, .. }) if target == "t1"));
+    assert_eq!(d.mailbox.take_expired(), 1, "dispatch gave an old request a new lifetime");
 }
 
 #[test]

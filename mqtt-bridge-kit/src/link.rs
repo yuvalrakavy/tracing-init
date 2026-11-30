@@ -133,6 +133,7 @@ impl Reporter {
     }
 
     /// Fold a command's field samples and verify its terminal request coverage before reasserting State.
+    /// Requires an already-modelled target. An unmodelled target's values and coverage are discarded.
     pub fn report_answered_state(&self, target: &str, values: PropertyMap, answered: &[(&str, &str)], context: &crate::RequestContext) {
         let sample = crate::ContextualState::new(crate::TargetState::new(target, values), context.clone());
         self.reports.fold_answer(target, vec![sample], context, answered.iter().map(|&(field, id)| (field, id, None)));

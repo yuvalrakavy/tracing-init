@@ -1060,6 +1060,20 @@ async fn r1_last_retraction_and_expiry_wake_waiting_worker() {
 }
 
 #[test]
+fn try_take_returns_the_owed_answer_when_the_last_state_expires() {
+    let mailbox = up();
+    let mut request = value("t", "f", json!(1));
+    request.deadline = Some(Instant::now());
+    mailbox.post_target(vec![request]);
+
+    let work = mailbox.try_take();
+    assert!(matches!(work, Some(Work::Answer { ref target, .. }) if target == "t"), "first take after expiry returned {work:?}");
+    assert_eq!(mailbox.take_expired(), 1);
+    mailbox.answered("t");
+    assert!(mailbox.try_take().is_none());
+}
+
+#[test]
 fn r1_committed_displacements_and_expiry_keep_the_original_id() {
     let mailbox = up();
     let reports = crate::reports::Reports::new();
