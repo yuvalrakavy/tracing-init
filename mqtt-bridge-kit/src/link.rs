@@ -132,6 +132,12 @@ impl Reporter {
         self.reports.state_with_context(target, values, assumed, context);
     }
 
+    /// Fold a command's field samples and verify its terminal request coverage before reasserting State.
+    pub fn report_answered_state(&self, target: &str, values: PropertyMap, answered: &[(&str, &str)], context: &crate::RequestContext) {
+        let sample = crate::ContextualState::new(crate::TargetState::new(target, values), context.clone());
+        self.reports.fold_answer(target, vec![sample], context, answered.iter().map(|&(field, id)| (field, id, None)));
+    }
+
     /// Retract a target gone from the device (a unit no longer in the controller's list): its
     /// retained `State` is cleared — an empty retained payload — and it is left out of the model,
     /// until it is reported again. Never waits.

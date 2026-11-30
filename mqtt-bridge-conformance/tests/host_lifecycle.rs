@@ -505,7 +505,15 @@ async fn a_stopped_device_answers_its_held_requests() {
         let t = h.topics(&lamp);
         assert!(h.eventually(bound(), |h| h.subscribed(&t.command())).await, "the instance's requests were never subscribed");
         assert!(h.eventually(bound(), |h| h.status(&lamp).as_deref() == Some("unreachable")).await, "{:?}", h.statuses(&lamp));
-        assert!(h.desire(&lamp, "t1", "power", json!(true), Req { expiry: Some(60), conflict: None }));
+        let id = "af".repeat(32);
+        assert!(
+            h.broker.publish(
+                &t.desired_target("t1"),
+                r#"{"power":true}"#,
+                &SendOptions::default().expiry(60).user_property("request-id", &id)
+            ),
+            "stop fixture admits a target write with an ID"
+        );
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(h.delete(&lamp));
         assert!(
@@ -513,6 +521,17 @@ async fn a_stopped_device_answers_its_held_requests() {
             "the request held for the stopped device was never answered: {:?}",
             h.errors(&lamp)
         );
+        let packet = h
+            .published(&t.error())
+            .into_iter()
+            .find(|r| r.user_property("request-id") == Some(&id))
+            .expect("stop drain preserves the request-id user property");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&packet.payload).unwrap()["request-id"],
+            id,
+            "stop-drained Error keeps its original ID in the body"
+        );
+        assert!(h.published(&t.state("t1")).is_empty(), "draining a target with no model creates no State");
         assert!(h.stop().await);
     })
     .await
@@ -792,4 +811,87 @@ async fn a_target_config_created_live_in_the_setup_window_is_not_retracted() {
         assert!(h.stop().await);
     })
     .await
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Disconnect {
+    Link,
+    InstanceStop,
+    Shutdown,
+    Watchdog,
+}
+
+async fn disconnect_with_waiting_refresh(path: Disconnect) {
+    let lamp = instance_name(&format!("disconnect-{path:?}"));
+    let fleet = Fleet::new(acknowledged());
+    let mut h = serving_tuned("disconnect-outcome", &lamp, fleet, |host| {
+        let bound = if path == Disconnect::Watchdog { Duration::from_millis(500) } else { Duration::from_secs(10) };
+        host.timing(mqtt_bridge_kit::TimingOverrides { operation: Some(bound), ..quick_timing() })
+    })
+    .await;
+    let old = "f".repeat(64);
+    let new = "a".repeat(64);
+    let device = h.built(&lamp).await;
+    device.answer_times(
+        Op::Apply,
+        Some("t1"),
+        if path == Disconnect::Watchdog { Answer::Block(Duration::from_secs(4)) } else { Answer::Hang },
+        1,
+    );
+    let t = h.topics(&lamp);
+    let post = |level, id: &str| {
+        h.broker.publish(
+            &t.desired_target("t1"),
+            json!({"level":level}).to_string(),
+            &SendOptions::default().expiry(30).user_property("request-id", id),
+        )
+    };
+    assert!(post(1, &old), "first request reaches the worker");
+    assert!(h.eventually(bound(), |_| !device.applies().is_empty()).await, "old write is in flight before replacement");
+    assert!(post(2, &new), "replacement reaches the queue during apply");
+    let reply = "Store/replies/outcome";
+    assert!(h.command(&lamp, json!({"command":"refresh"}), Some((reply, b"waiting"))), "refresh queues during apply");
+    assert!(h.broker.publish(&t.desired_target("t1"), "{", &SendOptions::default()), "ingress barrier follows the waiting refresh");
+    assert!(
+        h.eventually(bound(), |h| !h.errors_for(&lamp, "malformed").is_empty()).await,
+        "all previous packets were admitted before disconnect"
+    );
+    match path {
+        Disconnect::Link => device.set_up(false),
+        Disconnect::InstanceStop => assert!(h.delete(&lamp), "deleting the instance asks its worker to stop"),
+        Disconnect::Shutdown => assert!(h.stop_host().await, "session shuts down with the old apply in flight"),
+        Disconnect::Watchdog => {}
+    }
+    assert!(
+        h.eventually(bound(), |h| h.replies(reply).iter().any(|r| r["reason"] == "refused")).await,
+        "{path:?} flushes the waiting refresh refusal"
+    );
+    let packets = h.published(reply);
+    assert_eq!(packets.len(), 1, "{path:?} answers the waiting caller once");
+    assert_eq!(packets[0].correlation_data().map(|b| b.as_ref()), Some(&b"waiting"[..]), "{path:?} keeps correlation on the failure reply");
+    let errors: Vec<_> = h.published(&t.error()).into_iter().filter(|e| e.user_property("request-id") == Some(&old)).collect();
+    assert_eq!(errors.len(), 1, "{path:?} emits one displacement for the old in-flight request");
+    let error: serde_json::Value = serde_json::from_slice(&errors[0].payload).unwrap();
+    assert_eq!(error["reason"], "superseded", "{path:?} identifies replacement as the terminal outcome");
+    assert_eq!(error["request-id"], old, "{path:?} retains the displaced ID in the Error body");
+    if path != Disconnect::Shutdown {
+        assert!(h.stop().await, "the disconnect fixture stops and flushes");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn r1_worker_down_delivers_the_disconnect_outcome() {
+    disconnect_with_waiting_refresh(Disconnect::Link).await;
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn r1_lifecycle_stop_delivers_the_disconnect_outcome() {
+    disconnect_with_waiting_refresh(Disconnect::InstanceStop).await;
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn r1_session_shutdown_delivers_the_disconnect_outcome() {
+    disconnect_with_waiting_refresh(Disconnect::Shutdown).await;
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn r1_process_watchdog_delivers_the_disconnect_outcome() {
+    disconnect_with_waiting_refresh(Disconnect::Watchdog).await;
 }

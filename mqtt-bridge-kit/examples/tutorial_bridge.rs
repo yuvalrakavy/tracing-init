@@ -561,14 +561,10 @@ mod tests {
             self.broker.publish(&self.topics.desired(lamp, property), value.to_string(), &options);
         }
 
-        /// What the Store does to write several properties at once: the target message, then each
-        /// property's retained copy.
+        /// Send one non-retained target packet for an atomic group of properties.
         fn desire_many(&self, lamp: &str, values: Value) {
             let options = SendOptions::default().expiry(60).user_property("conflict", "RequestWins");
             self.broker.publish(&self.topics.desired_target(lamp), values.to_string(), &options);
-            for (property, value) in values.as_object().expect("an object") {
-                self.desire(lamp, property, value.clone());
-            }
         }
 
         async fn stop(self) -> bool {

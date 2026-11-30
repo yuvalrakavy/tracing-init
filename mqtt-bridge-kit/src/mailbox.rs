@@ -39,14 +39,12 @@
 //! written into a link that dies before that is held again at the disconnect, unless a newer value
 //! waits (mqtt_lutron, F5).
 //!
-//! **Target-level writes.** The Store publishes `Desired/{instance}/{target}` first, then each
-//! property topic retained (Store kit spec §4.2); the property copies are skipped here — whether
-//! the target write still waits or was already applied — so the device sees the values once,
-//! together.
+//! A target-level Desired applies its fields together and earns one Answer when its target is quiet.
+//! An Answer stays at its queue position until served or the device disconnects.
 //!
 //! Nothing waits under the lock and nothing is logged under it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -56,9 +54,9 @@ use tokio::sync::Notify;
 use tracing::{debug, info};
 
 use crate::driver::{CommandCall, Feedback};
-use crate::generations::{RequestContext, TargetGenerations};
+use crate::generations::{AuthorityLease, RequestContext, TargetGenerations};
 use crate::replies::ReplyTo;
-use crate::wire::Conflict;
+use crate::wire::{Conflict, ErrorReport, Reason};
 
 /// Momentary commands that may wait for a connected device; past it, one is refused.
 pub const MOMENTARY_CAP: usize = 64;
@@ -144,6 +142,18 @@ impl StateValue {
         self.target == target && self.property == property
     }
 
+    fn terminal(&self, reason: Reason, message: &str) -> ErrorReport {
+        ErrorReport::new(reason, message).context(&self.context).target(Some(&self.target)).property(&self.property)
+    }
+
+    fn displaced_by(&self, newer: &Self) -> Option<ErrorReport> {
+        if self.context.request_id().is_some() && self.context.request_id() == newer.context.request_id() {
+            None
+        } else {
+            Some(self.terminal(Reason::Superseded, "a newer request replaced this value"))
+        }
+    }
+
     fn expired(&self, now: Instant) -> bool {
         self.deadline.is_some_and(|d| now >= d)
     }
@@ -173,8 +183,26 @@ impl ReadKey {
     }
 }
 
+/// Verified at fold against the authority captured at request admission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwedRequest {
+    pub(crate) request_id: String,
+    seq: u64,
+    pub(crate) authority: AuthorityLease,
+}
+
+type AnsweredFields = BTreeMap<String, OwedRequest>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingAnswer {
+    target: String,
+    authority: AuthorityLease,
+    answered: AnsweredFields,
+}
+
 #[derive(Debug, Clone)]
 enum Entry {
+    Answer(PendingAnswer),
     State { value: StateValue, held: bool },
     Config { target: String, config: Option<Value>, context: RequestContext, held: bool },
     Momentary { target: Option<String>, call: CommandCall, reply: Option<ReplyTo>, deadline: Option<Instant>, context: RequestContext },
@@ -192,6 +220,7 @@ struct Caller {
 impl Entry {
     fn target(&self) -> Option<&str> {
         match self {
+            Entry::Answer(answer) => Some(&answer.target),
             Entry::State { value, .. } => Some(&value.target),
             Entry::Config { target, .. } => Some(target),
             Entry::Momentary { target, .. } => target.as_deref(),
@@ -205,6 +234,15 @@ impl Entry {
 /// What the worker takes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Work {
+    /// Read and reassert the current model after a group of target-level writes.
+    Answer {
+        /// Target that became quiet.
+        target: String,
+        /// Original authority with the observation lease captured at dispatch.
+        authority: AuthorityLease,
+        /// Opted-in fields whose request identities need a fresh sample.
+        answered: BTreeMap<String, OwedRequest>,
+    },
     /// One target's waiting values, for one `apply`; those whose [`Check`] says so are decided by
     /// the conflict rule first, each on its own.
     Apply {
@@ -365,6 +403,12 @@ pub struct Unanswered {
 
 #[derive(Debug, Default, Clone)]
 struct Inner {
+    answered_fields: BTreeSet<String>,
+    owed: BTreeMap<String, AuthorityLease>,
+    owed_requests: BTreeMap<String, AnsweredFields>,
+    owed_seq: u64,
+    answering: Option<PendingAnswer>,
+    terminal_errors: Vec<ErrorReport>,
     account_requests: bool,
     connected: bool,
     pending: VecDeque<Entry>,
@@ -403,9 +447,63 @@ struct Inner {
 }
 
 impl Inner {
+    fn queue_answers(&mut self) -> bool {
+        if !self.connected || self.owed.is_empty() {
+            return false;
+        }
+        let busy: HashSet<&str> = self
+            .pending
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::State { value, .. } => Some(value.target.as_str()),
+                _ => None,
+            })
+            .chain(self.in_flight.iter().map(|v| v.target.as_str()))
+            .chain(self.unproven.iter().map(|(v, _)| v.target.as_str()))
+            .collect();
+        let mut answers = Vec::new();
+        self.owed.retain(|target, authority| {
+            if busy.contains(target.as_str()) {
+                return true;
+            }
+            answers.push(Entry::Answer(PendingAnswer {
+                target: target.clone(),
+                authority: authority.clone(),
+                answered: self.owed_requests.remove(target).unwrap_or_default(),
+            }));
+            false
+        });
+        debug_assert!(self.owed.keys().all(|target| busy.contains(target.as_str())));
+        let queued = !answers.is_empty();
+        self.pending.extend(answers);
+        queued
+    }
+
+    // Restore newest obligations first. Admission sequence orders opaque IDs.
+    fn restore_answer(&mut self, answer: PendingAnswer) {
+        self.owed.entry(answer.target.clone()).or_insert(answer.authority);
+        if answer.answered.is_empty() {
+            return;
+        }
+        let fields = self.owed_requests.entry(answer.target).or_default();
+        for (field, request) in answer.answered {
+            if fields.get(&field).map_or(true, |existing| existing.seq < request.seq) {
+                fields.insert(field, request);
+            }
+        }
+    }
+
     /// Replace a waiting value with the same key, and put this one at the back.
     fn replace_state(&mut self, value: StateValue, held: bool) {
-        self.pending.retain(|e| !matches!(e, Entry::State { value: v, .. } if v.same_key(&value)));
+        self.pending.retain(|e| {
+            if let Entry::State { value: old, .. } = e {
+                if old.same_key(&value) {
+                    self.terminal_errors.extend(old.displaced_by(&value));
+                    return false;
+                }
+            }
+            true
+        });
         self.pending.push_back(Entry::State { value, held });
     }
 
@@ -460,7 +558,14 @@ impl Inner {
             .map(|v| (v.target.clone(), v.property.clone(), v.context.clone()))
             .collect();
         self.abandoned.extend(abandoned);
-        values.retain(|v| !v.expired(now));
+        values.retain(|v| {
+            if v.expired(now) {
+                self.terminal_errors.push(v.terminal(Reason::Refused, "request expired before apply"));
+                false
+            } else {
+                true
+            }
+        });
         let dropped = before - values.len();
         self.expired += dropped as u32;
         dropped
@@ -477,6 +582,15 @@ fn log_refusal(command: &str, target: Option<&str>, why: Refusal, first: bool) {
     }
 }
 
+/// Terminal command replies and displaced values collected in a single disconnect.
+#[derive(Debug, Default)]
+pub struct DisconnectOutcome {
+    /// Reads and commands to refuse, including their original reply destinations.
+    pub unanswered: Vec<Unanswered>,
+    /// Errors for values that could not be held again.
+    pub displaced: Vec<ErrorReport>,
+}
+
 /// See the module documentation.
 #[derive(Debug)]
 pub struct Mailbox {
@@ -485,6 +599,39 @@ pub struct Mailbox {
     inner: Mutex<Inner>,
     posted: Notify,
     policy_changed: Notify,
+}
+
+// Every mutation (including rejection, expiry and session-side retraction) passes
+// through this boundary. Publish and wake only after releasing the mailbox lock.
+struct Guard<'a> {
+    inner: Option<lock_order::sync::MutexGuard<'a, Inner>>,
+    mailbox: &'a Mailbox,
+}
+impl std::ops::Deref for Guard<'_> {
+    type Target = Inner;
+    fn deref(&self) -> &Inner {
+        self.inner.as_deref().expect("live guard")
+    }
+}
+impl std::ops::DerefMut for Guard<'_> {
+    fn deref_mut(&mut self) -> &mut Inner {
+        self.inner.as_deref_mut().expect("live guard")
+    }
+}
+impl Drop for Guard<'_> {
+    fn drop(&mut self) {
+        let queued = self.queue_answers();
+        let errors = std::mem::take(&mut self.terminal_errors);
+        drop(self.inner.take());
+        if queued {
+            self.mailbox.posted.notify_one();
+        }
+        if !errors.is_empty() {
+            if let Some(reports) = self.mailbox.reports.get().and_then(Weak::upgrade) {
+                reports.refused(errors, Vec::new());
+            }
+        }
+    }
 }
 
 impl Mailbox {
@@ -508,6 +655,14 @@ impl Mailbox {
     pub(crate) fn bind_reports(self: &Arc<Self>, reports: &Arc<crate::reports::Reports>) {
         assert!(self.reports.set(Arc::downgrade(reports)).is_ok(), "mailbox reports bound twice");
         reports.bind_mailbox(self);
+    }
+
+    pub(crate) fn install_observer(&self, reports: &crate::reports::Reports, observer: Option<Box<dyn crate::AnswerObserver>>) {
+        let mut inner = self.locked();
+        inner.answered_fields = observer.iter().flat_map(|o| o.answered_fields().iter().map(|f| (*f).to_owned())).collect();
+        // A failed start can retry with a newly constructed driver on this mailbox.
+        inner.owed_requests.clear();
+        reports.install_observer(observer);
     }
 
     // Called only with the mailbox lock held. Replacement must take that lock
@@ -587,8 +742,22 @@ impl Mailbox {
             if preserve {
                 inner.command_completion = None;
             }
+            let mut errors = Vec::new();
+            let mut keep_value = |value: &StateValue| {
+                let retired = retired.contains(Some(&value.target), &value.context);
+                if retired {
+                    errors.push(value.terminal(Reason::Refused, "the request mapping was retired"));
+                }
+                !retired
+            };
+            inner.owed.retain(|target, authority| !retired.contains(Some(target), &authority.context()));
+            inner.owed_requests.retain(|target, fields| {
+                fields.retain(|_, request| !retired.contains(Some(target), &request.authority.context()));
+                !fields.is_empty()
+            });
             inner.pending.retain_mut(|entry| match entry {
-                Entry::State { value, .. } => !retired.contains(Some(&value.target), &value.context),
+                Entry::Answer(answer) => !retired.contains(Some(&answer.target), &answer.authority.context()),
+                Entry::State { value, .. } => keep_value(value),
                 Entry::Config { target, context, .. } => !retired.contains(Some(target), context),
                 Entry::Momentary { target, call, reply, context, .. } if retired.contains(target.as_deref(), context) => {
                     unanswered.push(Unanswered {
@@ -616,8 +785,12 @@ impl Mailbox {
                 _ => true,
             });
             inner.momentary = inner.pending.iter().filter(|entry| matches!(entry, Entry::Momentary { .. })).count();
-            inner.in_flight.retain(|value| !retired.contains(Some(&value.target), &value.context));
-            inner.unproven.retain(|(value, _)| !retired.contains(Some(&value.target), &value.context));
+            inner.in_flight.retain(&mut keep_value);
+            inner.unproven.retain(|(value, _)| keep_value(value));
+            inner.terminal_errors.extend(errors);
+            if inner.answering.as_ref().is_some_and(|a| retired.contains(Some(&a.target), &a.authority.context())) {
+                inner.answering = None;
+            }
             if inner.in_flight_config.as_ref().is_some_and(|(target, _, context)| retired.contains(Some(target), context)) {
                 inner.in_flight_config = None;
             }
@@ -642,9 +815,9 @@ impl Mailbox {
         self.policy_changed.notified().await;
     }
 
-    fn locked(&self) -> lock_order::sync::MutexGuard<'_, Inner> {
+    fn locked(&self) -> Guard<'_> {
         // WAIT: mailbox-lock
-        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+        Guard { inner: Some(self.inner.lock().unwrap_or_else(|p| p.into_inner())), mailbox: self }
     }
 
     fn queued(&self, posted: Posted) -> Posted {
@@ -736,11 +909,10 @@ impl Mailbox {
         self.post_state_then(value, replay, |_, _| {})
     }
 
-    /// A target-level write: its values, applied together; their property copies, expected next,
-    /// are skipped. Each write held again before proof that it replaces is `withdraw`n as
+    /// A target-level write applies its values together and earns an Answer. Each write held again before proof that it replaces is `withdraw`n as
     /// [`post_state_then`](Self::post_state_then) does. Never waits.
     pub fn post_target_then(&self, values: Vec<StateValue>, mut withdraw: impl FnMut(&str, &str)) -> Posted {
-        let until = Instant::now() + COPY_WINDOW;
+        let reports = self.reports.get().and_then(Weak::upgrade);
         let posted = {
             let mut inner = self.locked();
             if values.iter().any(|value| !self.context_is_current(Some(&value.target), &value.context)) {
@@ -753,7 +925,15 @@ impl Mailbox {
                 if inner.pending.iter().any(|e| matches!(e, Entry::State { value: v, .. } if v.same_key(&value) && v.reheld)) {
                     withdrawals.push((value.target.clone(), value.property.clone()));
                 }
-                inner.copies.insert((value.target.clone(), value.property.clone()), (value.value.clone(), until, value.context.clone()));
+                let authority = value.context.authority();
+                inner.owed.insert(value.target.clone(), authority);
+                if let Some(id) = value.context.request_id().filter(|_| inner.answered_fields.contains(&value.property)) {
+                    if let Some(authority) = reports.as_ref().and_then(|r| r.model_authority(&value.target, &value.context)) {
+                        inner.owed_seq = inner.owed_seq.checked_add(1).expect("admission sequence exhausted");
+                        let request = OwedRequest { request_id: id.to_owned(), seq: inner.owed_seq, authority };
+                        inner.owed_requests.entry(value.target.clone()).or_default().insert(value.property.clone(), request);
+                    }
+                }
                 // A live write of the key, as `post_state`'s: the replay pin goes (second final gate 3).
                 inner.bases.remove(&(value.target.clone(), value.property.clone()));
                 value.check = Check { replayed: false, held };
@@ -982,8 +1162,9 @@ impl Mailbox {
     /// and not finished — unless a newer value for its key waits. Waiting state and configs stay,
     /// held; waiting reads are dropped; waiting momentary commands are refused. Returns the refused
     /// commands, and the dropped reads someone waits on an answer for, to be reported.
-    pub fn disconnected(&self) -> Vec<Unanswered> {
+    pub fn disconnected(&self) -> DisconnectOutcome {
         let mut unanswered = Vec::new();
+        let displaced;
         let first = {
             let mut inner = self.locked();
             let was_connected = std::mem::replace(&mut inner.connected, false);
@@ -996,7 +1177,18 @@ impl Mailbox {
             again.append(&mut inner.in_flight);
             let mut newest: Vec<StateValue> = Vec::new();
             for value in again.into_iter().rev() {
-                if !newest.iter().any(|v| v.same_key(&value)) && !inner.waits_for(&value) {
+                let replacement = inner
+                    .pending
+                    .iter()
+                    .find_map(|e| match e {
+                        Entry::State { value: v, .. } if v.same_key(&value) => Some(v),
+                        _ => None,
+                    })
+                    .or_else(|| newest.iter().find(|v| v.same_key(&value)));
+                if let Some(newer) = replacement {
+                    let error = value.displaced_by(newer);
+                    inner.terminal_errors.extend(error);
+                } else {
                     newest.push(value);
                 }
             }
@@ -1017,8 +1209,10 @@ impl Mailbox {
                 unanswered.push(command);
             }
             let waiting = std::mem::take(&mut inner.pending);
+            let mut waiting_answers = Vec::new();
             for entry in waiting {
                 match entry {
+                    Entry::Answer(answer) => waiting_answers.push(answer),
                     Entry::State { mut value, .. } => {
                         value.check.held = true;
                         inner.pending.push_back(Entry::State { value, held: true });
@@ -1042,6 +1236,13 @@ impl Mailbox {
                     }
                 }
             }
+            for answer in waiting_answers.into_iter().rev() {
+                inner.restore_answer(answer);
+            }
+            if let Some(answer) = inner.answering.take() {
+                inner.restore_answer(answer);
+            }
+            displaced = std::mem::take(&mut inner.terminal_errors);
             inner.momentary = 0;
             inner.full_logged = false;
             let mut first = false;
@@ -1053,7 +1254,19 @@ impl Mailbox {
         for (i, u) in unanswered.iter().filter(|u| u.momentary).enumerate() {
             log_refusal(&u.command, u.target.as_deref(), Refusal::DeviceDown, first && i == 0);
         }
-        unanswered
+        DisconnectOutcome { unanswered, displaced }
+    }
+
+    pub(crate) fn refuse_drained(&self, reports: &crate::reports::Reports, message: &str) {
+        let errors = self.drain_values().into_iter().map(|v| v.terminal(Reason::Refused, message)).collect();
+        reports.refused(errors, Vec::new());
+    }
+
+    pub(crate) fn answered(&self, target: &str) {
+        let mut inner = self.locked();
+        if inner.answering.as_ref().is_some_and(|a| a.target == target) {
+            inner.answering = None;
+        }
     }
 
     /// The next of what was held while the device was down — a target's values, or a config — or
@@ -1118,6 +1331,11 @@ impl Mailbox {
         loop {
             let charge = if inner.account_requests { inner.pending.front().map_or(0, budget::entry) } else { 0 };
             match inner.pending.front()? {
+                Entry::Answer(_) => {
+                    let Some(Entry::Answer(answer)) = inner.pending.pop_front() else { unreachable!() };
+                    inner.answering = Some(answer.clone());
+                    return Some(Work::Answer { target: answer.target, authority: answer.authority, answered: answer.answered });
+                }
                 Entry::State { value, .. } => {
                     // A target's waiting config goes before its values.
                     let target = value.target.clone();
@@ -1213,9 +1431,15 @@ impl Mailbox {
         let mut dropped = 0;
         let work = {
             let mut inner = self.locked();
+            if !inner.connected {
+                return None;
+            }
             let mut work = Mailbox::next(&mut inner, Instant::now(), &mut dropped);
-            if let Some(reports) = self.reports.get().and_then(Weak::upgrade).filter(|reports| reports.fenced()) {
+            if let Some(reports) =
+                self.reports.get().and_then(Weak::upgrade).filter(|reports| matches!(work, Some(Work::Answer { .. })) || reports.fenced())
+            {
                 match &mut work {
+                    Some(Work::Answer { authority, .. }) => *authority = reports.observation(&authority.context()).authority(),
                     Some(Work::Configure { context, .. } | Work::Execute { context, .. } | Work::Read { context, .. }) => {
                         *context = reports.observation(context);
                     }
@@ -1267,6 +1491,18 @@ impl Mailbox {
                 {
                     kept.push(value);
                 } else {
+                    if in_flight {
+                        let replacement = inner.pending.iter().find_map(|e| match e {
+                            Entry::State { value: newer, .. } if newer.same_key(&value) => Some(newer),
+                            _ => None,
+                        });
+                        let error = if let Some(newer) = replacement {
+                            value.displaced_by(newer)
+                        } else {
+                            Some(value.terminal(Reason::Refused, "request expired or mapping retired before apply"))
+                        };
+                        inner.terminal_errors.extend(error);
+                    }
                     if in_flight && value.expired(now) {
                         inner.expired += 1;
                         if value.reheld {
@@ -1332,7 +1568,11 @@ impl Mailbox {
         if unacknowledged {
             for value in applied {
                 let at = match inner.unproven.iter().position(|(v, _)| v.same_key(&value)) {
-                    Some(i) => inner.unproven.remove(i).1,
+                    Some(i) => {
+                        let (old, at) = inner.unproven.remove(i);
+                        inner.terminal_errors.extend(old.displaced_by(&value));
+                        at
+                    }
                     None => now,
                 };
                 inner.unproven.push((value, at));
@@ -1398,11 +1638,13 @@ impl Mailbox {
     }
 
     /// Every state value waiting, taken out, in order — for a device's stop, which answers each
-    /// (multi-device spec §4.4 step 2: `superseded` on a Config change, `refused` otherwise). Configs
+    /// with a refusal carrying its original request context. Configs
     /// stay; the momentary commands and reads are [`disconnected`](Self::disconnected)'s. Never
     /// waits.
     pub fn drain_values(&self) -> Vec<StateValue> {
         let mut inner = self.locked();
+        inner.owed.clear();
+        inner.owed_requests.clear();
         let mut values = Vec::new();
         inner.pending.retain_mut(|entry| match entry {
             Entry::State { value, .. } => {
@@ -1421,7 +1663,15 @@ impl Mailbox {
         let now = Instant::now();
         let mut inner = self.locked();
         let before = inner.pending.len();
-        inner.pending.retain(|entry| !matches!(entry, Entry::State { value, .. } if value.expired(now)));
+        let mut errors = Vec::new();
+        inner.pending.retain(|entry| match entry {
+            Entry::State { value, .. } if value.expired(now) => {
+                errors.push(value.terminal(Reason::Refused, "request expired before apply"));
+                false
+            }
+            _ => true,
+        });
+        inner.terminal_errors.extend(errors);
         let swept = before - inner.pending.len();
         inner.expired += swept as u32;
         swept

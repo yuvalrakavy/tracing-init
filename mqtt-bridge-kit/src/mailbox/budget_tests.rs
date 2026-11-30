@@ -62,7 +62,7 @@ fn oversized_property_and_target_updates_preserve_the_old_queue_and_copy_state()
         "oversized target update bypassed mailbox admission"
     );
     assert_eq!(withdrawals, 0, "rejected target update withdrew an existing assumption");
-    assert_eq!(mailbox.post_state(value("level", 64), false), Posted::Skipped, "rejected target update changed the old copy pin");
+    assert!(mailbox.locked().copies.is_empty(), "rollback preserves the empty copy table");
     assert!(
         matches!(mailbox.post_state(value("level", 16384), false), Posted::Refused(_)),
         "oversized property update bypassed mailbox admission"
@@ -165,11 +165,11 @@ fn replacements_credit_superseded_contents_and_inflight_state_keeps_its_capacity
     assert_eq!(mailbox.post_target(vec![value("level", 2049)]), Posted::Queued, "replacement charged both old and new contents");
     assert!(matches!(mailbox.try_take(), Some(Work::Apply { .. })));
     assert!(
-        matches!(mailbox.post_state(value("other", 4096), false), Posted::Refused(Refusal::ByteLimit)),
+        matches!(mailbox.post_state(value("other", 6144), false), Posted::Refused(Refusal::ByteLimit)),
         "taking state released its in-flight capacity"
     );
     mailbox.failed();
-    assert_eq!(mailbox.post_state(value("other", 4096), false), Posted::Queued, "failed state kept its in-flight charge");
+    assert_eq!(mailbox.post_state(value("other", 6144), false), Posted::Queued, "failed state kept its in-flight charge");
 }
 
 #[test]

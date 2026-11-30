@@ -91,10 +91,10 @@ pub use buffering::BufferLimits;
 pub use completion::CommandCompletion;
 pub use config::TimingOverrides;
 pub use driver::{
-    CommandCall, CommandClass, CommandSpec, DeviceDriver, DriverInfo, FailureClass, Feedback, LinkError, OpError, PropertyFailure,
-    PropertyMap, Scope, TargetState, Timing, Value, Writes,
+    AnswerObserver, CommandCall, CommandClass, CommandSpec, DeviceDriver, DriverInfo, FailureClass, Feedback, LinkError, OpError,
+    PropertyFailure, PropertyMap, Scope, TargetState, Timing, Value, Writes,
 };
-pub use generations::{ContextualState, RequestContext, RequestKind, RequestPolicy, TargetGenerations};
+pub use generations::{ContextualState, FieldOrder, RequestContext, RequestKind, RequestPolicy, TargetGenerations};
 pub use host::{DeviceConfig, FactoryError, Host};
 pub use link::{LinkContext, LinkHandle, ReadBack, Reporter};
 pub use managed::{ProcessService, ServiceContext, ServiceTiming};

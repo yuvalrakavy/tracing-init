@@ -18,7 +18,7 @@
 //! futures need not be `Send`, and a driver that blocks its thread holds up only itself — never the
 //! MQTT side or the stop.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -275,6 +275,10 @@ enum Step {
     Work(Work),
 }
 
+// Only a field present in the read may supply conflict evidence. Resolve its value
+// against the live model after all intervening validation and driver awaits.
+type Observations = BTreeMap<String, (RequestContext, BTreeSet<String>)>;
+
 /// See the module documentation.
 pub(crate) struct Worker<D: DeviceDriver> {
     pub(crate) driver: D,
@@ -287,6 +291,7 @@ pub(crate) struct Worker<D: DeviceDriver> {
     clock: Arc<OpClock>,
     outage: DeviceOutage,
     generation: u64,
+    last_heard: Instant,
     /// When the last connect began: the next waits out `retry` from it.
     last_attempt: Option<Instant>,
     /// What the bridge knew of the device when a link that had recovered (its catch-up done) was
@@ -320,6 +325,7 @@ impl<D: DeviceDriver> Worker<D> {
             abandoned: Arc::new(Abandoned::default()),
             clock: Arc::new(OpClock::new()),
             generation: 0,
+            last_heard: Instant::now(),
             last_attempt: None,
             before: None,
             before_policy: None,
@@ -334,15 +340,6 @@ impl<D: DeviceDriver> Worker<D> {
     /// Whether the stop has been asked: no more work is taken.
     fn stopping(&self) -> bool {
         self.stopping.as_ref().is_some_and(|stop| *stop.borrow())
-    }
-
-    /// The runtime assumes what it wrote to a target with assumed feedback: proven at once for an
-    /// acknowledged write, unproven until a probe for an unacknowledged one (re-gate R3).
-    fn assume(&self, target: &str, values: PropertyMap, context: &RequestContext) {
-        match self.info.writes {
-            Writes::Acknowledged => self.reports.state_with_context(target, values, true, context),
-            Writes::Unacknowledged => self.reports.assume_unproven_with_context(target, values, context),
-        }
     }
 
     /// A probe or read proved every write made before it: the unproven ones, and their assumptions.
@@ -413,15 +410,14 @@ impl<D: DeviceDriver> Worker<D> {
 
     /// Proof of life: the first good read — or, for a driver that cannot read, probe. A device
     /// that answers with something unusable has answered: that proves it alive too.
-    async fn prove(&mut self, handle: &LinkHandle) -> Result<Option<Vec<ContextualState>>, LinkError> {
+    async fn prove(&mut self, handle: &LinkHandle) -> Result<Option<Observations>, LinkError> {
         let timing = self.info.timing;
         let observation = self.reports.observation(&RequestContext::default());
         // WAIT: device-op
         match op(handle, timing.operation, "read_state", self.driver.read_state_with_context(Scope::All)).await {
-            Ok(mut states) => {
+            Ok(states) => {
                 self.proven();
-                self.fold(&mut states, &observation);
-                Ok(Some(states))
+                Ok(Some(self.fold(states, &observation)))
             }
             Err(OpError::Link(e)) => Err(e),
             // WAIT: device-op
@@ -465,14 +461,8 @@ impl<D: DeviceDriver> Worker<D> {
     /// against the proving read — a target it did not give is read on its own — then applied a
     /// target at a time; then, for an unacknowledged device, a probe proves it taken. Returns how
     /// many values were written.
-    async fn catch_up(&mut self, handle: &LinkHandle, read: Option<Vec<ContextualState>>) -> Result<usize, LinkError> {
-        let mut proving: BTreeMap<(String, RequestContext), PropertyMap> = BTreeMap::new();
-        for state in read.into_iter().flatten() {
-            if self.reports.context_is_current(Some(&state.state.target), &state.context) {
-                let context = if self.reports.fenced() { state.context } else { RequestContext::default() };
-                proving.entry((state.state.target, context)).or_default().extend(state.state.values);
-            }
-        }
+    async fn catch_up(&mut self, handle: &LinkHandle, read: Option<Observations>) -> Result<usize, LinkError> {
+        let proving = read.unwrap_or_default();
         let mut applied = 0;
         // A target's setup first, then the held values.
         while let Some((target, config, context)) = self.mailbox.take_held_config_with_context() {
@@ -559,11 +549,22 @@ impl<D: DeviceDriver> Worker<D> {
     }
 
     /// Fold a read into the retained model.
-    fn fold(&self, states: &mut [ContextualState], observation: &RequestContext) {
-        for state in states {
-            state.context = std::mem::take(&mut state.context).observing(observation);
-            self.reports.state_with_context(&state.state.target, state.state.values.clone(), false, &state.context);
+    fn fold(&self, states: Vec<ContextualState>, observation: &RequestContext) -> Observations {
+        let mut observed = Observations::new();
+        for sample in states {
+            let Some(context) = sample.context.sample_under(observation) else { continue };
+            let target = sample.state.target;
+            let fields: Vec<_> = sample.state.values.keys().filter(|f| crate::topics::valid_segment(f)).cloned().collect();
+            if self.reports.merge_report(&target, sample.state.values, false, &context) {
+                let (source, previous) = observed.entry(target).or_insert_with(|| (context.clone(), BTreeSet::new()));
+                if *source != context && self.reports.fenced() {
+                    previous.clear();
+                }
+                *source = context;
+                previous.extend(fields);
+            }
         }
+        observed
     }
 
     /// Pure driver admission runs under the operation clock, before cached or
@@ -608,9 +609,9 @@ impl<D: DeviceDriver> Worker<D> {
             return Ok(0);
         }
         let map: PropertyMap = values.iter().map(|v| (v.property.clone(), v.value.clone())).collect();
-        let observation = self.reports.observation(&RequestContext::default());
-        let context = batch_context(&values.last().expect("nonempty values").context, &values).observing(&observation);
-        match self.validate(handle, Some(target), &context, RequestKind::Apply(&map), true).await {
+        let context = batch_context(&values.last().expect("nonempty values").context, &values);
+        let observation = self.reports.observation(&context);
+        match self.validate(handle, Some(target), &observation, RequestKind::Apply(&map), true).await {
             Ok(()) => {}
             Err(OpError::Link(error)) => return Err(error),
             Err(error) => {
@@ -637,8 +638,8 @@ impl<D: DeviceDriver> Worker<D> {
                         // What the device acknowledged is what the bridge knows (the lead's F2).
                         self.reports.written_with_context(target, &map, reported_before, &context);
                     }
-                    if feedback == Feedback::Assumed && self.reports.reports_for(target) == reported_before {
-                        self.assume(target, map, &context);
+                    if feedback == Feedback::Assumed {
+                        self.reports.assume_after_write(target, map, &context, reported_before, self.info.writes == Writes::Unacknowledged);
                     }
                     Ok(values.len())
                 }
@@ -658,8 +659,14 @@ impl<D: DeviceDriver> Worker<D> {
                     if self.info.writes == Writes::Acknowledged {
                         self.reports.written_with_context(target, &applied, reported_before, &context);
                     }
-                    if feedback == Feedback::Assumed && self.reports.reports_for(target) == reported_before && !applied.is_empty() {
-                        self.assume(target, applied, &context);
+                    if feedback == Feedback::Assumed {
+                        self.reports.assume_after_write(
+                            target,
+                            applied,
+                            &context,
+                            reported_before,
+                            self.info.writes == Writes::Unacknowledged,
+                        );
                     }
                     for failure in &failures {
                         let reason = match failure.class {
@@ -808,11 +815,11 @@ impl<D: DeviceDriver> Worker<D> {
     async fn serve(&mut self, handle: &LinkHandle) -> LinkError {
         let timing = self.info.timing;
         let mut last_read = Instant::now();
-        let mut last_heard = Instant::now();
+        self.last_heard = Instant::now();
         let mailbox = self.mailbox.clone();
         loop {
             let poll_at = timing.poll.map(|p| last_read + p);
-            let probe_at = self.probe_due(last_heard);
+            let probe_at = self.probe_due(self.last_heard);
             let stable_at = self.outage.stable_at();
             // WAIT: worker-up
             let step = tokio::select! {
@@ -833,15 +840,15 @@ impl<D: DeviceDriver> Worker<D> {
                     self.outage.stable();
                     Ok(())
                 }
-                Step::Probe => self.probe(handle).await.map(|()| last_heard = Instant::now()),
+                Step::Probe => self.probe(handle).await.map(|()| self.last_heard = Instant::now()),
                 Step::Poll => {
                     let observation = self.reports.observation(&RequestContext::default());
                     // WAIT: device-op
                     let polled = match op(handle, timing.operation, "read_state", self.driver.read_state_with_context(Scope::All)).await {
-                        Ok(mut states) => {
-                            last_heard = Instant::now();
+                        Ok(states) => {
+                            self.last_heard = Instant::now();
                             self.proven();
-                            self.fold(&mut states, &observation);
+                            self.fold(states, &observation);
                             Ok(())
                         }
                         Err(OpError::Link(e)) => Err(e),
@@ -875,6 +882,7 @@ impl<D: DeviceDriver> Worker<D> {
 
     async fn work(&mut self, handle: &LinkHandle, work: Work) -> Result<(), LinkError> {
         let (context, operation) = match &work {
+            Work::Answer { .. } => (None, "answer"),
             Work::Apply { values, .. } => (values.last().map(|value| &value.context), "apply_dispatch"),
             Work::Configure { context, .. } => (Some(context), "configure"),
             Work::Execute { context, call, .. } => (Some(context), call.command.as_str()),
@@ -888,6 +896,32 @@ impl<D: DeviceDriver> Worker<D> {
     async fn work_inner(&mut self, handle: &LinkHandle, work: Work) -> Result<(), LinkError> {
         let timing = self.info.timing;
         match work {
+            Work::Answer { target, authority, answered } => {
+                let context = authority.context();
+                if self.reports.model_authority(&target, &context).is_some() {
+                    let scope = Scope::Target(target.clone());
+                    // WAIT: device-op
+                    let read =
+                        op(handle, timing.operation, "answer read", self.driver.read_state_with_request_context(scope, &context)).await;
+                    let states = match read {
+                        Ok(states) => {
+                            self.last_heard = Instant::now();
+                            self.proven();
+                            states
+                        }
+                        Err(OpError::Link(error)) => return Err(error),
+                        Err(_) => Vec::new(),
+                    };
+                    self.reports.fold_answer(
+                        &target,
+                        states,
+                        &context,
+                        answered.iter().map(|(field, r)| (field.as_str(), r.request_id.as_str(), Some(&r.authority))),
+                    );
+                }
+                self.mailbox.answered(&target);
+                Ok(())
+            }
             Work::Apply { target, values } => {
                 let values = self.decide(handle, &target, values, &BTreeMap::new()).await?;
                 self.write_values(handle, &target, values).await.map(drop)
@@ -934,9 +968,9 @@ impl<D: DeviceDriver> Worker<D> {
                 // WAIT: device-op
                 let result = op(handle, timing.operation, "read_state", self.driver.read_state_with_request_context(scope, &observation))
                     .await
-                    .map(|mut states| {
+                    .map(|states| {
                         self.proven();
-                        self.fold(&mut states, &observation);
+                        self.fold(states, &observation);
                         None
                     });
                 // A failure goes to Error too, as every command's does (review C13).
@@ -970,7 +1004,7 @@ impl<D: DeviceDriver> Worker<D> {
         handle: &LinkHandle,
         target: &str,
         values: Vec<StateValue>,
-        proving: &BTreeMap<(String, RequestContext), PropertyMap>,
+        proving: &Observations,
     ) -> Result<Vec<StateValue>, LinkError> {
         let values = self.mailbox.revalidate(values);
         let Some(first) = values.first() else {
@@ -990,18 +1024,16 @@ impl<D: DeviceDriver> Worker<D> {
             return Ok(values);
         }
         let timing = self.info.timing;
-        let (current, values) = if self.mailbox.feedback(target, self.info.feedback) == Feedback::Assumed {
-            (self.reports.values_of(target), values)
-        } else if let Some(read) = values.first().and_then(|value| {
-            let context = if self.reports.fenced() { value.context.clone() } else { RequestContext::default() };
-            proving.get(&(target.to_owned(), context))
-        }) {
-            (Some(read.clone()), values)
-        } else {
+        let assumed = self.mailbox.feedback(target, self.info.feedback) == Feedback::Assumed;
+        let mut direct = Observations::new();
+        let requested = first.context.clone();
+        let matches = |(context, _): &&(RequestContext, BTreeSet<String>)| !self.reports.fenced() || context == &requested;
+        let mut evidence = proving.get(target).filter(matches);
+        if !assumed && evidence.is_none() {
             let context = values.first().map(|value| batch_context(&value.context, &values)).unwrap_or_default();
             let context = self.reports.observation(&context);
             // WAIT: device-op
-            let current = match op(
+            match op(
                 handle,
                 timing.operation,
                 "read_state",
@@ -1009,26 +1041,15 @@ impl<D: DeviceDriver> Worker<D> {
             )
             .await
             {
-                Ok(mut states) => {
+                Ok(states) => {
                     self.proven();
-                    self.fold(&mut states, &context);
-                    let mut current: Option<PropertyMap> = None;
-                    for state in states
-                        .into_iter()
-                        .filter(|s| s.state.target == target && self.reports.observation_matches(target, &s.context, &context))
-                    {
-                        current.get_or_insert_with(PropertyMap::new).extend(state.state.values);
-                    }
-                    current
+                    direct = self.fold(states, &context);
                 }
                 Err(OpError::Link(e)) => return Err(e),
-                Err(other) => {
-                    debug!(target, error = %other, "The device's answer to the conflict read was unusable; its values are unknown");
-                    None
-                }
-            };
-            (current, self.mailbox.revalidate(values))
-        };
+                Err(other) => debug!(target, error = %other, "The conflict read was unusable"),
+            }
+            evidence = direct.get(target).filter(matches);
+        }
         // The table or driver phase may have changed while a read was awaited.
         let values = self.mailbox.revalidate(values);
         if let Some(first) = values.first() {
@@ -1044,6 +1065,11 @@ impl<D: DeviceDriver> Worker<D> {
             }
         }
         let befores = self.befores();
+        let current = if assumed {
+            self.reports.values_of(target)
+        } else {
+            evidence.and_then(|(context, fields)| self.reports.winning_values(target, context, fields))
+        };
         let (mut apply, mut superseded, mut unknown, mut satisfied) = (Vec::new(), Vec::new(), Vec::new(), 0);
         for value in values {
             if !value.check.any() {
@@ -1164,7 +1190,7 @@ impl<D: DeviceDriver> Worker<D> {
         let _ = tokio::time::timeout_at(deadline.into(), crate::link::under_deadline(deadline, self.driver.disconnect())).await;
         self.clock.set(None);
         let unanswered = self.mailbox.disconnected();
-        report_refused(&self.reports, unanswered, LINK_LOST_BEFORE);
+        report_disconnect(&self.reports, unanswered, LINK_LOST_BEFORE);
         self.reports.status(LinkStatus::Unreachable);
         self.outage.failed(&error);
     }
@@ -1178,6 +1204,13 @@ const CUT_OFF: &str = "the command was cut off while it ran: the device may or m
 
 /// What a read's caller past its deadline is told.
 const READ_EXPIRED: &str = "the command reached its expiry while it waited for the device; not executed";
+
+/// Submit the entire disconnect outcome before the caller seals or flushes output.
+pub(crate) fn report_disconnect(reports: &Reports, outcome: crate::mailbox::DisconnectOutcome, message: &str) {
+    let (mut errors, replies) = refusals(outcome.unanswered, message);
+    errors.extend(outcome.displaced);
+    reports.refused(errors, replies);
+}
 
 /// What a disconnect refused, or what expired: each command on `Error`, and every reply waited for.
 pub(crate) fn report_refused(reports: &Reports, unanswered: Vec<Unanswered>, message: &str) {

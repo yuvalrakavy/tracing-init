@@ -220,15 +220,9 @@ impl Harness {
         self.broker.publish(&topic, value.to_string(), &req.options().retained())
     }
 
-    /// The Store's `desire_many`: the target message, then each property topic, retained.
+    /// Publish one non-retained target-level Desired packet.
     pub fn desire_many(&self, target: &str, values: Value, req: Req) -> bool {
-        let sent = self.broker.publish(&self.topics.desired_target(target), values.to_string(), &req.options());
-        if let Value::Object(map) = &values {
-            for (property, value) in map {
-                self.desire(target, property, value.clone(), req);
-            }
-        }
-        sent
+        self.broker.publish(&self.topics.desired_target(target), values.to_string(), &req.options())
     }
 
     /// The Store's retraction of a property's request: an empty retained publish.

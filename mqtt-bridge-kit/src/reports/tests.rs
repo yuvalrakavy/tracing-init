@@ -491,3 +491,28 @@ fn offline_retired_name_bytes_and_changed_queue_are_bounded() {
     reports.remove(&"x".repeat(129 * 1024));
     assert!(!reports.locked().changed.iter().any(|name| name.len() > 128 * 1024));
 }
+
+#[test]
+fn r1_stale_samples_leave_order_report_watermarks_and_written_evidence_intact() {
+    let reports = Reports::new();
+    let sample = |sample_seq, change_seq, value| {
+        let context = RequestContext::default().with_field_order([("f1".into(), crate::FieldOrder { sample_seq, change_seq })].into());
+        reports.state_with_context("t", json!({"f1":value}).as_object().unwrap().clone(), false, &context);
+    };
+    sample(8, 8, -50);
+    sample(11, 10, -40);
+    let watermark = reports.reports_for("t");
+    reports.written("t", json!({"f1":-20}).as_object().unwrap(), watermark);
+    sample(10, 10, -40);
+    sample(11, 11, -30);
+    let state = reports.locked();
+    let model = &state.targets["t"];
+    assert_eq!(
+        model.field_order["f1"],
+        crate::FieldOrder { sample_seq: 11, change_seq: 10 },
+        "older and equal samples preserve both source counters verbatim"
+    );
+    assert_eq!(model.values["f1"], -40, "stale observations never overwrite the winning scalar");
+    assert_eq!(model.seen["f1"], watermark, "stale observations cannot suppress later assumed writes");
+    assert_eq!(state.written["t"]["f1"], -20, "stale observations leave acknowledged conflict evidence intact");
+}

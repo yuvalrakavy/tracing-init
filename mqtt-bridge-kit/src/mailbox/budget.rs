@@ -68,6 +68,7 @@ fn config(target: &str, contents: Option<&Value>, cause: &RequestContext) -> usi
 }
 pub(super) fn entry(entry: &Entry) -> usize {
     match entry {
+        Entry::Answer(_) => 0, // Answer reads are consequences of admitted writes.
         Entry::State { value, .. } => state(value),
         Entry::Config { target, config: contents, context, .. } => config(target, contents.as_ref(), context),
         Entry::Momentary { target, call, reply, context, .. } => command_bytes(target.as_deref(), call, reply.as_ref(), context),

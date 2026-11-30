@@ -285,6 +285,18 @@ Details the runtime fixes (spec §5.1), which the lanes' payloads rely on:
 - A reply goes to the command's MQTT v5 response topic with its correlation data, shaped as an
   `Event`. A response topic on one of the bridge's own lanes, or on a request lane under the same
   root, is refused as `malformed`.
+- The bridge publishes retained State when a target changes. The Store sends one target-level
+  Desired packet with all requested fields and an expiry. The
+  worker applies the fields together. Once the target has no pending, in-flight or unproven writes,
+  it earns one target read. The bridge publishes the model as retained State even if the values
+  are unchanged, the device refused the write, or the read returns no usable samples.
+  Writes arriving after that read is queued earn a later answer. A device outage holds the
+  obligation through reconnect and catch-up.
+- Only a current modelled target receives an answer State. A removed or unmapped target, a refused
+  admission and an instance without a worker produce no answer State. Broker reconnect republishes
+  live models and pending removals. A refresh publishes model changes before its reply.
+- With assumed feedback, each field reported during apply keeps the device's value. Successful
+  unreported fields are assumed. An unacknowledged write stays unproven until a successful probe or read.
 - A retained target-level `Desired` or a retained `Command` is refused as `malformed`.
 - The bridge advertises a 1 MiB maximum packet size.
 - JSON Schemas for each lane's payload are in [`../schemas`](../schemas); the conformance suite
@@ -324,10 +336,23 @@ it must occur once and contain exactly 64 lowercase hexadecimal characters (the 
 SHA-256 of its canonical operation). Invalid or duplicate identifiers reject the request.
 The runtime validates the spelling; the driver owns operation-specific digest validation.
 `RequestContext::request_id()` preserves the value across driver queues. Request `Error`
-documents echo it as the optional JSON field `"request-id"`, including malformed requests
+documents echo it in the MQTT user property and optional JSON field `"request-id"`, including malformed requests
 whose identifier itself is valid. Invalid or duplicate identifiers are never echoed.
 Requests without it retain their existing wire behavior. Expiry and request identity do
 not change generation authority, equality, hashing or mailbox coalescing keys.
+
+A displaced field produces a `superseded` Error for the previous request. Same-ID replacement
+in the same slot and retraction are silent. Expiry, retirement and stop drain refuse unapplied
+fields with their original identity. State never carries the `request-id` user property.
+
+Drivers can implement `DeviceDriver::answer_observer()` to attach their own coverage properties
+to State at seal and reconnect. The default stores only target authority. The observer declares
+a bounded set of fields. Only an ID admitted on a live model and sampled after the outcome earns
+coverage, including an explicit JSON null. Implementations of `AnswerObserver` run under the
+Reports lock and must return promptly. Drivers that stamp observations use
+`RequestContext::with_field_order` for callbacks and every read, keeping sample and value-change
+sequences monotone across link reconnects. A command can report samples and their coverage together
+through `Reporter::report_answered_state`.
 
 ## Retained recovery for managed bridges
 

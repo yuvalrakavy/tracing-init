@@ -90,7 +90,7 @@ fn coalesced_read_refusals_preserve_each_callers_trace_and_absence() {
     for (reply, parent) in replies.iter().zip([Some(first), Some(second), None]) {
         assert_eq!(reply.context(&context).traceparent(), parent, "coalesced reply changed its caller's cause");
     }
-    let (_, refusals) = crate::worker::refusals(mailbox.disconnected(), "test disconnect");
+    let (_, refusals) = crate::worker::refusals(mailbox.disconnected().unanswered, "test disconnect");
     assert_eq!(refusals.len(), 3);
     for (message, parent) in refusals.iter().zip([Some(first), Some(second), None]) {
         assert_eq!(message.context.traceparent(), parent, "disconnect refusal changed its caller's cause");
@@ -628,7 +628,11 @@ async fn a_refused_publish_is_one_message_dropped() {
         ],
     };
     let mut batch = Batch::default();
-    batch.add_model(&device, Sealed { snapshot: model, retractions: Default::default(), charges: Default::default() }, false);
+    batch.add_model(
+        &device,
+        Sealed { snapshot: model, properties: Default::default(), retractions: Default::default(), charges: Default::default() },
+        false,
+    );
     let republished =
         tokio::time::timeout(Duration::from_secs(5), batch.publish(&shared, &client, &IN_TURN, usize::MAX, MAX_PACKET_SIZE as usize)).await;
     assert!(republished.is_ok(), "the republish did not end");
@@ -907,6 +911,7 @@ fn a_replacements_withdrawal_never_reverts_the_replacement() {
     let (_shared, device) = (rig.shared.clone(), rig.device.clone());
     device.reports.state("t1", serde_json::json!({"level": 20}).as_object().unwrap().clone(), false);
     let topic = re_held_assumption(&device);
+    device.mailbox.connected();
     // The worker's turn, as soon as the live request is posted: it takes the replacement, applies
     // it, and assumes it.
     AFTER_POST.with(|hook| {
@@ -1223,5 +1228,136 @@ async fn an_old_sealed_cleanup_cannot_acknowledge_a_new_removal_of_the_same_name
         reports.retire_acknowledged_removals(incoming.line().acknowledged());
         assert_eq!(reports.model_sealed().retractions["RetiredLight"], newer, "old sealed model={full_model} retired the newer removal");
         assert!(!reports.removals_inflight(), "the newer removal was incorrectly marked sent");
+    }
+}
+
+#[test]
+fn r1_state_and_error_wire_properties() {
+    let mut device = metadata_device();
+    device.tag = Some("host".into());
+    let id = "ab".repeat(32);
+    let context = crate::RequestContext::default().with_request_id(Some(&id)).unwrap();
+    device.reports.state_with_context("t", Default::default(), false, &context);
+    device.reports.request_error(ErrorReport::new(Reason::Refused, "expired").context(&context));
+    device.reports.error(ErrorReport::new(Reason::Rejected, "bad").context(&context));
+    let mut batch = Batch::default();
+    batch.add(&device, device.reports.take_sealed());
+    let state = &batch.model[0];
+    assert!(state.retain, "answer State is retained");
+    assert!(state.properties.user_properties.contains(&("via".into(), "host".into())), "host State retains via");
+    assert!(!state.properties.user_properties.iter().any(|(key, _)| key == "request-id"), "State omits request-id");
+    for error in [&batch.answers[0], &batch.unsolicited[0]] {
+        assert!(!error.retain, "terminal errors are transient");
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&error.payload).unwrap()["request-id"], id, "Error body identifies request");
+        assert!(error.properties.user_properties.contains(&("request-id".into(), id.clone())), "Error user property identifies request");
+    }
+}
+
+#[test]
+fn r1_budget_rollback_preserves_old_coverage_and_refuses_only_incoming_id() {
+    use crate::mailbox::Work;
+    let mut device = metadata_device();
+    device.mailbox = Mailbox::with_byte_limit(Some(2048));
+    device.mailbox.bind_reports(&device.reports);
+    device.mailbox.install_observer(&device.reports, Some(Box::<crate::test_support::Coverage>::default()));
+    device.mailbox.connected();
+    let topic = device.topics.desired_target("t1");
+    device.reports.state("t1", Default::default(), false);
+    device.reports.take();
+    let send = |body, id: &str| {
+        let props = PublishProperties { user_properties: vec![("request-id".into(), id.into())], ..Default::default() };
+        route(
+            &device,
+            &topic,
+            &Publish::new(topic.clone(), QoS::AtLeastOnce, serde_json::to_vec(&body).unwrap(), Some(props)),
+            Instant::now(),
+        );
+    };
+    let old = "f".repeat(64);
+    let incoming = "a".repeat(64);
+    send(serde_json::json!({"f1":1}), &old);
+    send(serde_json::json!({"f1":2,"new":"z".repeat(8192)}), &incoming);
+    let failed = device.reports.take();
+    assert_eq!(failed.answer_errors.len(), 1, "ByteLimit refuses exactly the incoming packet");
+    assert_eq!(
+        failed.answer_errors[0].context.request_id(),
+        Some(incoming.as_str()),
+        "rolled-back displacement emits no Error for the restored request"
+    );
+    assert!(failed.states.is_empty(), "byte refusal never reasserts State");
+    assert!(
+        matches!(device.mailbox.try_take(),Some(Work::Apply {values,..}) if values.len()==1 && values[0].value==1),
+        "rollback restores all old pending values"
+    );
+    device.mailbox.applied(false);
+    assert!(
+        matches!(device.mailbox.try_take(),Some(Work::Answer{answered,..}) if answered.len()==1 && answered["f1"].request_id==old),
+        "rollback restores the old obligation with its own token"
+    );
+    device.mailbox.answered("t1");
+    assert!(device.mailbox.try_take().is_none(), "a rejected packet earns no extra read");
+}
+
+#[test]
+fn r1_command_coverage_is_sealed_on_state_before_the_event() {
+    let mut device = metadata_device();
+    device.tag = Some("host".into());
+    device.mailbox.bind_reports(&device.reports);
+    device.mailbox.install_observer(&device.reports, Some(Box::<crate::test_support::Coverage>::default()));
+    let reporter = crate::Reporter::new(device.reports.clone());
+    let fields = |v| serde_json::json!({"f1":v}).as_object().unwrap().clone();
+    let context = |seq| {
+        crate::RequestContext::default().with_field_order([("f1".into(), crate::FieldOrder { sample_seq: seq, change_seq: seq })].into())
+    };
+    reporter.state_with_context("t1", fields(-30), false, &context(11));
+    device.reports.take();
+    reporter.report_answered_state("t1", fields(-40), &[("f1", "resync")], &context(10));
+    device.reports.event(Outbound { context: context(10), topic: Some(device.topics.event()), payload: b"{}".to_vec(), correlation: None });
+    let mut batch = Batch::default();
+    batch.add(&device, device.reports.take_sealed());
+    let output: Vec<_> = IN_TURN.into_iter().flat_map(|part| batch.drain(part)).collect();
+    assert_eq!(output.len(), 2, "command resync seals one State and one event reply");
+    assert_eq!(output[0].topic, device.topics.state("t1"), "the command's State precedes its Event");
+    assert_eq!(output[1].topic, device.topics.event(), "command reply follows verified coverage");
+    let mut replay = Batch::default();
+    replay.add_model(&device, device.reports.model_sealed(), false);
+    for state in [&output[0], &replay.model[0]] {
+        assert!(state.retain, "both seal and reconnect send retained State");
+        assert!(state.properties.user_properties.contains(&("via".into(), "host".into())), "observer preserves the host via tag");
+        assert!(
+            state.properties.user_properties.contains(&("coverage".into(), "resync/true".into())),
+            "coverage properties identify the overtaken command sample"
+        );
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&state.payload).unwrap()["f1"], -30, "resync keeps the newer merged value");
+    }
+}
+
+#[test]
+fn r1_ingress_refusals_do_not_touch_the_model_or_earn_an_answer() {
+    for why in ["retained", "malformed", "unmapped", "retired"] {
+        let device = metadata_device();
+        device.mailbox.bind_reports(&device.reports);
+        device.mailbox.connected();
+        let table = crate::TargetGenerations { instance: "instance".into(), targets: [("t1".into(), "current".into())].into() };
+        device.reports.install_policy(crate::RequestPolicy::Fenced(table));
+        device.reports.state_with_context("t1", Default::default(), false, &crate::RequestContext::new("current").unwrap());
+        device.reports.take();
+        let target = if why == "unmapped" { "other" } else { "t1" };
+        let generation = if why == "retired" { "retired" } else { "current" };
+        let topic = device.topics.desired_target(target);
+        let props = PublishProperties { user_properties: vec![("target-generation".into(), generation.into())], ..Default::default() };
+        let mut packet = Publish::new(
+            topic.clone(),
+            QoS::AtLeastOnce,
+            if why == "malformed" { b"?".to_vec() } else { br#"{"f1":1}"#.to_vec() },
+            Some(props),
+        );
+        packet.retain = why == "retained";
+        route(&device, &topic, &packet, Instant::now());
+        let changes = device.reports.take();
+        assert_eq!(changes.errors.len() + changes.answer_errors.len(), 1, "{why} ingress rejection emits its own Error");
+        assert!(changes.states.is_empty(), "a {why} ingress rejection earns zero wire States");
+        assert!(device.mailbox.try_take().is_none(), "a {why} ingress rejection leaves no write or answer");
+        assert!(device.reports.values_of("other").is_none(), "refusal creates no model for an unmapped name");
     }
 }

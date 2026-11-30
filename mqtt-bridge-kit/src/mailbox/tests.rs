@@ -143,7 +143,7 @@ fn stop_and_ordinary_retirement_still_cut_off_an_active_committing_command() {
         mailbox.try_take().unwrap();
         let completion = mailbox.command_completion().unwrap();
         if stop {
-            assert_eq!(mailbox.disconnected().len(), 1);
+            assert_eq!(mailbox.disconnected().unanswered.len(), 1);
         } else {
             reports.replace_generations(&initial, next.clone()).unwrap();
         }
@@ -404,7 +404,9 @@ fn a_new_mailbox_is_down_until_the_first_connect() {
     assert_eq!(mailbox.post_state(value("u1", "power", json!(true)), false), Posted::Held);
     assert_eq!(mailbox.post_command(Some("u1".into()), call("reset"), None, None), Posted::Refused(Refusal::DeviceDown));
     assert_eq!(mailbox.post_read(ReadKey::Refresh(None), None, None, None), Posted::Dropped);
-    assert!(mailbox.try_take().is_some(), "the held value is in the mailbox");
+    assert!(mailbox.try_take().is_none(), "disconnected workers take no work");
+    mailbox.connected();
+    assert!(mailbox.take_held().is_some(), "the held value stays in the mailbox until reconnect");
 }
 
 /// Held state keeps the latest value per (target, property), in the order the values were last
@@ -476,29 +478,22 @@ fn a_targets_values_are_taken_together_up_to_a_command_for_it() {
                 format!("{target}:{}", values.iter().map(|v| v.property.as_str()).collect::<Vec<_>>().join("+"))
             }
             Work::Execute { call, .. } => call.command.clone(),
+            Work::Answer { target, .. } => format!("answer {target}"),
             other => format!("{other:?}"),
         })
         .collect();
-    assert_eq!(shape, ["tv:power+input", "amp:volume", "learn", "tv:volume"]);
+    assert_eq!(shape, ["tv:power+input", "amp:volume", "learn", "tv:volume", "answer tv"], "the target answer follows its last write");
 }
 
-/// The property copies of a target-level write are skipped — while it waits and after it was
-/// applied — so the device sees the values once; a copy with another value is a request of its own.
 #[test]
-fn the_property_copies_of_a_target_write_are_skipped() {
+fn r1_target_packet_batches_without_copy_pins() {
     let mailbox = up();
     mailbox.post_target(vec![value("tv", "power", json!(true)), value("tv", "input", json!("hdmi1"))]);
-    assert_eq!(mailbox.post_state(value("tv", "power", json!(true)), false), Posted::Skipped);
-    let first = drain(&mailbox);
-    assert_eq!(first.len(), 1, "the target write was not one apply: {first:?}");
-    assert_eq!(
-        mailbox.post_state(value("tv", "input", json!("hdmi1")), false),
-        Posted::Skipped,
-        "a copy after the apply was applied again"
+    assert!(mailbox.locked().copies.is_empty(), "target packets leave no property copy pins");
+    assert!(
+        matches!(mailbox.try_take(), Some(Work::Apply { values, .. }) if values.len() == 2),
+        "one target packet makes one atomic apply"
     );
-    assert_eq!(mailbox.post_state(value("tv", "input", json!("hdmi2")), false), Posted::Queued);
-    assert_eq!(applied(&drain(&mailbox)), vec![("tv".into(), "input".into(), json!("hdmi2"))]);
-    assert_eq!(mailbox.post_state(value("tv", "power", json!(true)), false), Posted::Queued, "a copy is skipped once only");
 }
 
 /// A retraction removes the request wherever it is: waiting, held, in flight.
@@ -537,7 +532,7 @@ fn momentary_commands_and_reads() {
     let reply = ReplyTo::new("R/Event/i", None);
     assert_eq!(mailbox.post_read(ReadKey::Refresh(Some("u1".into())), None, Some(reply.clone()), None), Posted::Queued);
     assert_eq!(mailbox.post_read(ReadKey::Refresh(Some("u1".into())), None, Some(reply.clone()), None), Posted::Queued);
-    let unanswered = mailbox.disconnected();
+    let unanswered = mailbox.disconnected().unanswered;
     assert_eq!(unanswered.iter().filter(|u| u.momentary).count(), MOMENTARY_CAP, "the waiting momentary commands were not refused");
     let reads: Vec<&Unanswered> = unanswered.iter().filter(|u| !u.momentary).collect();
     assert_eq!(reads.len(), 1, "the reads were not coalesced");
@@ -826,7 +821,7 @@ async fn take_waits_for_a_post_and_a_post_never_waits() {
 fn a_read_with_no_response_topic_is_refused_at_a_disconnect() {
     let mailbox = up();
     assert_eq!(mailbox.post_read(ReadKey::Refresh(Some("u1".into())), None, None, None), Posted::Queued);
-    let unanswered = mailbox.disconnected();
+    let unanswered = mailbox.disconnected().unanswered;
     assert_eq!(unanswered.len(), 1, "a read with no response topic was dropped silently at a disconnect");
     assert_eq!((unanswered[0].command.as_str(), unanswered[0].replies.len()), ("refresh", 0));
 }
@@ -919,6 +914,8 @@ fn a_target_level_write_drops_the_replay_pin() {
     let mut again = value("u1", "level", json!(22));
     again.basis = Some(basis(24));
     mailbox.post_state(again, true);
+    assert!(matches!(mailbox.try_take(), Some(Work::Answer { .. })), "the queued answer precedes the replay");
+    mailbox.answered("u1");
     let Some(Work::Apply { values, .. }) = mailbox.try_take() else { panic!("nothing taken") };
     assert_eq!(
         values[0].basis.as_ref().and_then(|b| b.before.clone()),
@@ -1013,4 +1010,142 @@ fn a_sweep_drops_the_held_values_past_their_deadline() {
     let left = held_values(&mailbox);
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].values.iter().map(|v| v.property.as_str()).collect::<Vec<_>>(), vec!["level"]);
+}
+
+#[test]
+fn r1_scene_answers_follow_every_write_in_queue_order() {
+    let mailbox = up();
+    for index in 0..20 {
+        let target = index.to_string();
+        for level in [1, 2, 3] {
+            mailbox.post_target(vec![value(&target, "level", json!(level))]);
+        }
+    }
+    for index in 0..20 {
+        assert!(
+            matches!(mailbox.try_take(), Some(Work::Apply { target, values }) if target == index.to_string() && values[0].value == 3),
+            "all scene writes run before the first answer"
+        );
+        mailbox.applied(false);
+    }
+    for index in 0..20 {
+        let work = mailbox.try_take().expect("every quiet scene target earns an answer");
+        assert!(matches!(work, Work::Answer { target, .. } if target == index.to_string()), "each target gets one answer in queue order");
+        mailbox.answered(&index.to_string());
+    }
+    assert!(mailbox.try_take().is_none(), "a burst earns one answer per target");
+}
+
+#[tokio::test]
+async fn r1_last_retraction_and_expiry_wake_waiting_worker() {
+    for retract in [true, false] {
+        let mailbox = up();
+        let mut request = value("t", "f", json!(1));
+        if !retract {
+            request.deadline = Some(Instant::now());
+        }
+        let mut sleeper = std::pin::pin!(mailbox.take());
+        tokio::select! {
+            biased;
+            _ = &mut sleeper => panic!("take on an empty mailbox must sleep"),
+            _ = std::future::ready(()) => {}
+        }
+        mailbox.post_target(vec![request]);
+        if retract {
+            mailbox.retract("t", "f");
+        }
+        let work = tokio::time::timeout(Duration::from_millis(100), sleeper).await;
+        assert!(matches!(work, Ok(Work::Answer { .. })), "expiry or retraction wakes take for its answer");
+    }
+}
+
+#[test]
+fn r1_committed_displacements_and_expiry_keep_the_original_id() {
+    let mailbox = up();
+    let reports = crate::reports::Reports::new();
+    mailbox.bind_reports(&reports);
+    let mut old = value("t", "f", json!(1));
+    old.context = RequestContext::default().with_request_id(Some(&"f".repeat(64))).unwrap();
+    let mut fresh = old.clone();
+    fresh.context = RequestContext::default().with_request_id(Some(&"a".repeat(64))).unwrap();
+    fresh.deadline = Some(Instant::now());
+    mailbox.post_target(vec![old.clone(), value("t", "other", json!(2))]);
+    mailbox.post_target(vec![old.clone()]);
+    assert!(reports.take().answer_errors.is_empty(), "same-id redelivery emits no displacement");
+    mailbox.post_target(vec![fresh.clone()]);
+    let errors = reports.take().answer_errors;
+    assert_eq!(errors.len(), 1, "committed partial replacement emits one superseded error");
+    assert_eq!(errors[0].context.request_id(), old.context.request_id(), "displacement keeps old identity");
+    mailbox.try_take();
+    let errors = reports.take().answer_errors;
+    assert_eq!(errors.len(), 1, "expiry emits exactly one refusal");
+    assert_eq!(errors[0].context.request_id(), fresh.context.request_id(), "expiry keeps the expiring identity");
+}
+
+#[test]
+fn r1_default_obligations_are_authority_only() {
+    let mailbox = up();
+    for n in 0..32 {
+        let mut req = value("t", &format!("f{n}"), json!(n));
+        req.context = RequestContext::default().with_request_id(Some(&format!("{n:064x}"))).unwrap();
+        mailbox.post_target(vec![req]);
+    }
+    let inner = mailbox.locked();
+    assert_eq!(inner.owed.len(), 1, "all arbitrary fields share one authority obligation");
+    assert!(inner.owed_requests.is_empty(), "ordinary bridges retain zero per-field IDs");
+    assert!(inner.owed["t"].context().request_id().is_none(), "ordinary authority drops request identity");
+}
+
+#[test]
+fn r1_disconnected_answers_coalesce_by_admission_order() {
+    let mailbox = up();
+    let reports = crate::reports::Reports::new();
+    mailbox.bind_reports(&reports);
+    struct Fields;
+    impl crate::AnswerObserver for Fields {
+        fn answered_fields(&self) -> &[&str] {
+            &["a", "b", "c"]
+        }
+        fn on_answer(&mut self, _: &str, _: &[(&str, &str)]) {}
+        fn on_merge(&mut self, _: &str, _: &[&str]) -> bool {
+            false
+        }
+        fn on_target_reset(&mut self, _: &str) {}
+        fn format_state_properties(&self, _: &str) -> Vec<(String, String)> {
+            vec![]
+        }
+    }
+    mailbox.install_observer(&reports, Some(Box::new(Fields)));
+    reports.state("t", Default::default(), false);
+    let post = |field, digit: &str| {
+        let mut v = value("t", field, json!(1));
+        v.context = RequestContext::default().with_request_id(Some(&digit.repeat(64))).unwrap();
+        mailbox.post_target(vec![v]);
+    };
+    post("a", "f");
+    post("b", "f");
+    mailbox.try_take();
+    mailbox.applied(false);
+    assert!(matches!(mailbox.try_take(), Some(Work::Answer { .. })), "first answer can be detached");
+    post("a", "d");
+    mailbox.retract("t", "a");
+    post("a", "b");
+    mailbox.disconnected();
+    post("c", "a");
+    assert!(mailbox.try_take().is_none(), "nothing dispatches during a device outage");
+    mailbox.connected();
+    assert!(matches!(mailbox.take_held(), Some(Held::Values(h)) if h.values.len()==2), "held writes stay ahead of all waiting answers");
+    mailbox.applied(false);
+    for _ in 0..3 {
+        mailbox.connected();
+        assert!(
+            matches!(mailbox.try_take(),Some(Work::Answer { answered, .. }) if answered["a"].request_id == "b".repeat(64) && answered["b"].request_id == "f".repeat(64) && answered["c"].request_id == "a".repeat(64)),
+            "flaps preserve latest opaque ID per field including disjoint writes"
+        );
+        mailbox.disconnected();
+    }
+    mailbox.connected();
+    assert!(matches!(mailbox.try_take(), Some(Work::Answer { .. })), "one final answer survives the flaps");
+    mailbox.answered("t");
+    assert!(mailbox.try_take().is_none(), "successful completion discharges all merged marks");
 }

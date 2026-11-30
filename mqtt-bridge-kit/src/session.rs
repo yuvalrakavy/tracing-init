@@ -815,6 +815,14 @@ impl Out {
         Out { topic, retain, payload: payload.into(), properties, first: false, cleanup: None, publication: None, charge: None }
     }
 
+    pub(crate) fn error(topic: String, report: &ErrorReport) -> Self {
+        let mut out = Self::new(topic, false, report.encode(), None, None).context(&report.context);
+        if let Some(id) = report.context.request_id() {
+            out.properties.user_properties.push(("request-id".into(), id.into()));
+        }
+        out
+    }
+
     pub(crate) fn recovery(topic: String, snapshot: crate::RecoverySnapshot, shared: Arc<crate::recovery::RecoveryShared>) -> Self {
         let context = crate::RequestContext::default().with_traceparent(snapshot.context().traceparent());
         Self {
@@ -916,12 +924,13 @@ impl Batch {
     pub(crate) fn add(&mut self, device: &Device, changes: Sealed<Changes>) {
         let topics = &device.topics;
         let tag = device.tag.as_deref();
-        let Sealed { snapshot: Changes { answer_errors, replies, status, states, errors, events }, retractions, mut charges } = changes;
-        self.answers.extend(
-            answer_errors
-                .into_iter()
-                .map(|e| Out::new(topics.error(), false, e.encode(), None, None).context(&e.context).charged(charges.errors.pop_front())),
-        );
+        let Sealed {
+            snapshot: Changes { answer_errors, replies, status, states, errors, events },
+            retractions,
+            mut properties,
+            mut charges,
+        } = changes;
+        self.answers.extend(answer_errors.into_iter().map(|e| Out::error(topics.error(), &e).charged(charges.errors.pop_front())));
         self.answers.extend(replies.into_iter().map(|r| {
             Out::new(r.topic.unwrap_or_else(|| topics.event()), false, r.payload, r.correlation, None)
                 .context(&r.context)
@@ -930,10 +939,11 @@ impl Batch {
         self.model.extend(status.map(|s| Out::new(topics.status(), true, s.as_str().as_bytes().to_vec(), None, tag)));
         self.model.extend(states.into_iter().map(|(target, document, context)| {
             let mut out = Out::new(topics.state(&target), true, document, None, tag).context(&context);
+            out.properties.user_properties.extend(properties.remove(&target).unwrap_or_default());
             out.cleanup = retractions.get(&target).map(|nonce| (device.reports.clone(), target, *nonce));
             out
         }));
-        self.unsolicited.extend(errors.into_iter().map(|e| Out::new(topics.error(), false, e.encode(), None, None).context(&e.context)));
+        self.unsolicited.extend(errors.into_iter().map(|e| Out::error(topics.error(), &e)));
         self.unsolicited.extend(
             events
                 .into_iter()
@@ -953,7 +963,7 @@ impl Batch {
     /// `first`: said before `Active=true` — a configured instance's, once its read-back is granted
     /// (§4.6); the fixed instance's goes after it, as R1's did.
     pub(crate) fn add_model(&mut self, device: &Device, model: Sealed<Model>, first: bool) {
-        let Sealed { snapshot: model, retractions, .. } = model;
+        let Sealed { snapshot: model, retractions, mut properties, .. } = model;
         let (topics, tag) = (&device.topics, device.tag.as_deref());
         debug!(targets = model.states.len(), "Publishing the retained model again after a CONNACK");
         let said = |out: Out| if first { out.first() } else { out };
@@ -962,6 +972,7 @@ impl Batch {
         }
         for (target, document, context) in model.states {
             let mut out = Out::new(topics.state(&target), true, document, None, tag).context(&context);
+            out.properties.user_properties.extend(properties.remove(&target).unwrap_or_default());
             out.cleanup = retractions.get(&target).map(|nonce| (device.reports.clone(), target, *nonce));
             self.push(Part::Model, said(out));
         }
@@ -1108,7 +1119,8 @@ async fn flush(shared: &Shared, client: &AsyncClient, incoming: &mut Incoming, o
                 slot.batch = Batch::default();
                 continue;
             }
-            crate::worker::report_refused(&slot.device.reports, slot.device.mailbox.disconnected(), STOPPED_BEFORE);
+            crate::worker::report_disconnect(&slot.device.reports, slot.device.mailbox.disconnected(), STOPPED_BEFORE);
+            slot.device.mailbox.refuse_drained(&slot.device.reports, STOPPED_BEFORE);
             slot.batch.add(&slot.device, slot.device.reports.take_sealed());
             if !slot.announced {
                 let unpublished = slot.batch.drain(Part::Model).len();

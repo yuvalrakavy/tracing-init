@@ -635,7 +635,7 @@ pub(crate) async fn supervise(
     let (cause, blocked) = cause;
     if blocked {
         reports.status(LinkStatus::Unreachable);
-        worker::report_refused(&reports, mailbox.disconnected(), worker::LINK_LOST_BEFORE);
+        worker::report_disconnect(&reports, mailbox.disconnected(), worker::LINK_LOST_BEFORE);
     }
     (Died { part: "device", cause }, blocked)
 }

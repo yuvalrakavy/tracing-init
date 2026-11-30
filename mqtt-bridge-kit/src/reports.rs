@@ -15,7 +15,7 @@
 //!   before anything waits, so what is published is always the latest, and a publish cut short
 //!   (its session ended) loses nothing: the next session publishes the whole model again after its
 //!   CONNACK ([`Reports::model`]). Between takes a target's states coalesce to its latest; one that
-//!   did not change is not published again.
+//!   did not change is reasserted when a quiet target answers a Desired.
 //! - **Unsolicited `Error` and `Event`** are events, queued in order: at most
 //!   [`ERROR_CAP`] and [`EVENT_CAP`], the oldest displaced past it — one WARN
 //!   (`error_report_dropped`, `event_report_dropped`) when an episode of displacement starts, and an
@@ -33,7 +33,7 @@
 //! The lock is held only to change or copy what is waiting: never across an await, no other lock
 //! under it, and nothing logged under it.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Instant;
 
@@ -44,7 +44,9 @@ use tokio::sync::Notify;
 use tracing::{error, info, warn};
 
 use crate::driver::PropertyMap;
-use crate::generations::{RequestContext, RequestPolicy, RetiredGenerations, TargetGenerations};
+use crate::generations::{
+    AuthorityLease, ContextualState, FieldOrder, RequestContext, RequestPolicy, RetiredGenerations, TargetGenerations,
+};
 use crate::topics::valid_segment;
 use crate::wire::{encode_state, ErrorReport};
 
@@ -94,6 +96,7 @@ pub struct Outbound {
 
 #[derive(Debug, Default)]
 struct TargetModel {
+    field_order: BTreeMap<String, FieldOrder>,
     context: RequestContext,
     values: PropertyMap,
     assumed: bool,
@@ -170,6 +173,7 @@ struct Removal {
 
 #[derive(Debug)]
 struct State {
+    observer: Option<Box<dyn crate::AnswerObserver>>,
     recovery_epoch: u64,
     observation: Arc<()>,
     recovery_configurations: BTreeMap<String, Value>,
@@ -260,6 +264,7 @@ pub struct Model {
 
 /// Runtime-only publication metadata, sealed atomically with its public snapshot.
 pub(crate) struct Sealed<T> {
+    pub(crate) properties: BTreeMap<String, Vec<(String, String)>>,
     pub(crate) snapshot: T,
     pub(crate) retractions: BTreeMap<String, u64>,
     pub(crate) charges: crate::buffering::AnswerCharges,
@@ -279,6 +284,16 @@ fn known(state: &State) -> BTreeMap<String, PropertyMap> {
 }
 
 impl Reports {
+    pub(crate) fn install_observer(&self, observer: Option<Box<dyn crate::AnswerObserver>>) {
+        self.locked().observer = observer;
+    }
+
+    pub(crate) fn model_authority(&self, target: &str, context: &RequestContext) -> Option<AuthorityLease> {
+        let state = self.locked();
+        (state.targets.contains_key(target) && state.context_is_current(Some(target), context))
+            .then(|| context.clone().with_observation(state.observation.clone()).authority())
+    }
+
     pub(crate) fn discovery_context(&self, context: &RequestContext) -> RequestContext {
         let state = self.locked();
         match &state.request_policy {
@@ -305,11 +320,6 @@ impl Reports {
     }
     pub(crate) fn fenced(&self) -> bool {
         matches!(self.locked().request_policy, Some(RequestPolicy::Fenced(_)))
-    }
-    pub(crate) fn observation_matches(&self, target: &str, observed: &RequestContext, requested: &RequestContext) -> bool {
-        let state = self.locked();
-        state.context_is_current(Some(target), observed)
-            && (!matches!(state.request_policy, Some(RequestPolicy::Fenced(_))) || observed == requested)
     }
     pub(crate) fn install_policy(&self, policy: RequestPolicy) {
         let mut state = self.locked();
@@ -368,7 +378,7 @@ impl Reports {
         state.request_policy = Some(RequestPolicy::Fenced(next));
         for (target, old) in &retired.targets {
             if state.targets.get(target).is_some_and(|model| model.context == *old) {
-                state.targets.remove(target);
+                state.reset_target(target);
             }
             state.written.remove(target);
             state.readback.remove(target);
@@ -432,6 +442,11 @@ impl Reports {
             .collect::<Result<BTreeMap<_, _>, String>>()?;
         image.check_deadline()?;
         state.request_policy = Some(RequestPolicy::Fenced(image.generations.clone()));
+        if let State { observer: Some(observer), targets: old, .. } = &mut *state {
+            for target in old.keys() {
+                observer.on_target_reset(target);
+            }
+        }
         state.targets = targets;
         state.changed = image.states.keys().cloned().collect();
         state.written.clear();
@@ -470,6 +485,28 @@ impl Reports {
 }
 
 impl State {
+    fn reset_target(&mut self, target: &str) {
+        if self.targets.remove(target).is_some() {
+            if let Some(observer) = &mut self.observer {
+                observer.on_target_reset(target);
+            }
+        }
+    }
+
+    fn properties<'a>(&self, names: impl Iterator<Item = &'a String>) -> BTreeMap<String, Vec<(String, String)>> {
+        let Some(observer) = &self.observer else {
+            return BTreeMap::new();
+        };
+        names
+            .filter(|t| self.targets.contains_key(*t))
+            .filter_map(|t| {
+                let mut properties = observer.format_state_properties(t);
+                properties.retain(|(key, _)| key != "request-id");
+                (!properties.is_empty()).then(|| (t.clone(), properties))
+            })
+            .collect()
+    }
+
     fn context_is_current(&self, target: Option<&str>, context: &RequestContext) -> bool {
         if !context.observation_is_current(&self.observation) {
             return false;
@@ -505,6 +542,7 @@ impl Reports {
             state: Mutex::new(
                 "reports-lock",
                 State {
+                    observer: None,
                     recovery_epoch: 0,
                     observation: Arc::new(()),
                     recovery_configurations: BTreeMap::new(),
@@ -614,7 +652,12 @@ impl Reports {
     }
 
     /// Merge only observations belonging to the current mapping.
-    pub fn state_with_context(&self, target: &str, mut values: PropertyMap, assumed: bool, context: &RequestContext) {
+    pub fn state_with_context(&self, target: &str, values: PropertyMap, assumed: bool, context: &RequestContext) {
+        self.merge_report(target, values, assumed, context);
+    }
+
+    // A current sample supplies conflict provenance even when a newer sample wins the merge.
+    pub(crate) fn merge_report(&self, target: &str, mut values: PropertyMap, assumed: bool, context: &RequestContext) -> bool {
         let mut refused: Vec<String> = Vec::new();
         if !valid_segment(target) {
             refused.push(format!("target `{target}`"));
@@ -630,7 +673,7 @@ impl Reports {
         let (changed, newly_refused) = {
             let mut state = self.locked();
             if !state.context_is_current(Some(target), context) {
-                return;
+                return false;
             }
             let newly_refused: Vec<String> = refused.into_iter().filter(|name| state.refused_names.insert(name.clone())).collect();
             if !valid_segment(target) {
@@ -645,6 +688,7 @@ impl Reports {
         if changed {
             self.ready.notify_one();
         }
+        valid_segment(target)
     }
 
     /// Retract a target gone from the device: removed from the model, its retained `State` cleared
@@ -664,7 +708,7 @@ impl Reports {
             if !state.context_is_current(Some(target), context) {
                 return;
             }
-            state.targets.remove(target);
+            state.reset_target(target);
             state.written.remove(target);
             Self::remember_removal(&mut state, target, context);
         }
@@ -756,9 +800,19 @@ impl Reports {
                 if m.values.remove(property).is_none() {
                     return false;
                 }
+                m.field_order.remove(property);
+                m.seen.remove(property);
+                m.unproven.remove(property);
                 m.context = context.clone();
                 true
             });
+            if removed {
+                if let Some(observer) = &mut state.observer {
+                    if observer.answered_fields().contains(&property) {
+                        observer.on_merge(target, &[property]);
+                    }
+                }
+            }
             if removed && !state.changed.iter().any(|t| t == target) {
                 state.changed.push(target.to_owned());
             }
@@ -788,37 +842,136 @@ impl Reports {
 
     /// Merge a validated report into the model; whether anything changed.
     fn merge(state: &mut State, target: &str, values: PropertyMap, assumed: bool, context: &RequestContext) -> bool {
-        {
-            state.removed.remove(target);
-            let new = !state.targets.contains_key(target);
-            let fenced = matches!(state.request_policy, Some(RequestPolicy::Fenced(_)));
-            let model = state.targets.entry(target.to_owned()).or_default();
-            let replaced = model.context != *context;
-            if replaced && fenced {
-                *model = TargetModel { context: context.clone(), ..TargetModel::default() };
-            }
-            model.context = context.clone();
-            model.reports += 1;
-            let mut changed = new || replaced || model.assumed != assumed;
-            model.assumed = assumed;
-            for (property, value) in values {
-                // A report replaces what a write left of the key, and settles an unproven
-                // assumption of it.
-                model.seen.insert(property.clone(), model.reports);
-                model.unproven.remove(&property);
-                if let Some(written) = state.written.get_mut(target) {
-                    written.remove(&property);
-                }
-                if model.values.get(&property) != Some(&value) {
-                    model.values.insert(property, value);
-                    changed = true;
+        state.removed.remove(target);
+        let new = !state.targets.contains_key(target);
+        let model = state.targets.entry(target.to_owned()).or_default();
+        let replaced = model.context != *context;
+        if replaced && matches!(state.request_policy, Some(RequestPolicy::Fenced(_))) {
+            if !new {
+                if let Some(observer) = &mut state.observer {
+                    observer.on_target_reset(target);
                 }
             }
-            if changed && !state.changed.iter().any(|t| t == target) {
-                state.changed.push(target.to_owned());
-            }
-            changed
+            *model = TargetModel::default();
         }
+        let mut changed = new || replaced || model.assumed != assumed;
+        let mut changes = Vec::new();
+        let mut accepted = values.is_empty();
+        let report = model.reports + 1;
+        for (property, value) in values {
+            let mut transition = model.values.get(&property) != Some(&value);
+            if let Some(order) = context.field_order().and_then(|orders| orders.get(&property)) {
+                if let Some(old) = model.field_order.get(&property) {
+                    if order.sample_seq <= old.sample_seq {
+                        continue;
+                    }
+                    transition |= order.change_seq > old.change_seq;
+                }
+                model.field_order.insert(property.clone(), *order);
+            }
+            accepted = true;
+            model.seen.insert(property.clone(), report);
+            model.unproven.remove(&property);
+            if let Some(written) = state.written.get_mut(target) {
+                written.remove(&property);
+            }
+            if transition && state.observer.as_ref().is_some_and(|o| o.answered_fields().contains(&property.as_str())) {
+                changes.push(property.clone());
+            }
+            if model.values.get(&property) != Some(&value) {
+                model.values.insert(property, value);
+                changed = true;
+            }
+        }
+        if !accepted {
+            return false;
+        }
+        model.reports = report;
+        model.assumed = assumed;
+        model.context = context.clone();
+        if !changes.is_empty() {
+            let fields: Vec<_> = changes.iter().map(String::as_str).collect();
+            changed |= state.observer.as_mut().expect("observed fields").on_merge(target, &fields);
+        }
+        if changed && !state.changed.iter().any(|t| t == target) {
+            state.changed.push(target.to_owned());
+        }
+        changed
+    }
+
+    /// Fold all samples and verify coverage in the same model revision.
+    pub(crate) fn fold_answer<'a>(
+        &self,
+        target: &str,
+        states: Vec<ContextualState>,
+        context: &RequestContext,
+        answered: impl IntoIterator<Item = (&'a str, &'a str, Option<&'a AuthorityLease>)>,
+    ) {
+        {
+            let mut state = self.locked();
+            if !state.targets.contains_key(target) || !state.context_is_current(Some(target), context) {
+                return;
+            }
+            let mut observed = BTreeMap::new();
+            for sample in states {
+                let Some(source) = sample.context.sample_under(context) else { continue };
+                if sample.state.target != target || !state.context_is_current(Some(target), &source) {
+                    continue;
+                }
+                let mut values = sample.state.values;
+                values.retain(|field, _| valid_segment(field));
+                if values.is_empty() {
+                    continue;
+                }
+                if state.observer.is_some() {
+                    for field in values.keys() {
+                        let order = source.field_order().and_then(|orders| orders.get(field)).copied();
+                        let entry = observed.entry(field.clone()).or_insert(order);
+                        if order.map(|o| o.sample_seq) > entry.map(|o| o.sample_seq) {
+                            *entry = order;
+                        }
+                    }
+                }
+                Self::merge(&mut state, target, values, false, &source);
+            }
+            if let Some(observer) = &state.observer {
+                let verified: Vec<_> = answered
+                    .into_iter()
+                    .filter(|(field, _, authority)| {
+                        observed.contains_key(*field)
+                            && observer.answered_fields().contains(field)
+                            && authority.map_or(true, |lease| state.context_is_current(Some(target), &lease.context()))
+                    })
+                    .map(|(field, id, _)| (field, id))
+                    .collect();
+                if !verified.is_empty() {
+                    let model = &state.targets[target];
+                    let overtaken: Vec<_> = verified
+                        .iter()
+                        .filter_map(|&(field, _)| {
+                            let sample = observed[field]?;
+                            let winner = model.field_order.get(field)?;
+                            (winner.sample_seq > sample.sample_seq && winner.change_seq > sample.sample_seq).then_some(field)
+                        })
+                        .collect();
+                    let observer = state.observer.as_mut().expect("verified observer");
+                    observer.on_answer(target, &verified);
+                    if !overtaken.is_empty() {
+                        observer.on_merge(target, &overtaken);
+                    }
+                }
+            }
+        }
+        self.reassert_state(target);
+    }
+
+    pub(crate) fn winning_values(&self, target: &str, context: &RequestContext, observed: &BTreeSet<String>) -> Option<PropertyMap> {
+        let state = self.locked();
+        if !state.context_is_current(Some(target), context) {
+            return None;
+        }
+        let model = state.targets.get(target)?;
+        Some(observed.iter().filter_map(|f| model.values.get(f).map(|v| (f.clone(), v.clone()))).collect())
     }
 
     /// An `Error` message. Never waits: past [`ERROR_CAP`] waiting, the oldest goes.
@@ -945,6 +1098,7 @@ impl Reports {
             let dropped = std::mem::take(&mut state.removal_drops);
             let retractions =
                 state.changed.iter().filter_map(|target| state.removed.get(target).map(|entry| (target.clone(), entry.nonce))).collect();
+            let properties = state.properties(state.changed.iter());
             let states = std::mem::take(&mut state.changed)
                 .into_iter()
                 .filter_map(|target| match state.targets.get(&target) {
@@ -958,7 +1112,7 @@ impl Reports {
             let errors = state.errors.items.drain(..).collect();
             let events = state.events.items.drain(..).collect();
             (
-                Sealed { snapshot: Changes { answer_errors, replies, status, states, errors, events }, retractions, charges },
+                Sealed { properties, snapshot: Changes { answer_errors, replies, status, states, errors, events }, retractions, charges },
                 state.errors.displacing.take(),
                 state.events.displacing.take(),
                 dropped,
@@ -998,7 +1152,12 @@ impl Reports {
             state.targets.iter().map(|(t, m)| (t.clone(), encode_state(&m.values, m.assumed), m.context.clone())).collect();
         states.extend(state.removed.iter().map(|(t, entry)| (t.clone(), Vec::new(), entry.context.clone())));
         let retractions = state.removed.iter().map(|(target, entry)| (target.clone(), entry.nonce)).collect();
-        let model = Sealed { snapshot: Model { status: state.status, states }, retractions, charges: Default::default() };
+        let model = Sealed {
+            properties: state.properties(state.targets.keys()),
+            snapshot: Model { status: state.status, states },
+            retractions,
+            charges: Default::default(),
+        };
         let dropped = std::mem::take(&mut state.removal_drops);
         drop(state);
         Self::say_removal_overflow(dropped);
@@ -1073,18 +1232,34 @@ impl Reports {
 
     /// Install an assumption and its proof obligation atomically for this mapping.
     pub fn assume_unproven_with_context(&self, target: &str, values: PropertyMap, context: &RequestContext) {
+        self.assume_after_write(target, values, context, u64::MAX, true);
+    }
+
+    pub(crate) fn assume_after_write(
+        &self,
+        target: &str,
+        values: PropertyMap,
+        context: &RequestContext,
+        reported_before: u64,
+        unproven: bool,
+    ) {
         if !self.names_stand(target, None) {
             return;
         }
-        let values: PropertyMap = values.into_iter().filter(|(property, _)| self.names_stand(target, Some(property))).collect();
+        let mut values: PropertyMap = values.into_iter().filter(|(property, _)| self.names_stand(target, Some(property))).collect();
         let changed = {
             let mut state = self.locked();
             if !state.context_is_current(Some(target), context) {
                 return;
             }
             let model = state.targets.get(target);
+            values.retain(|field, _| !model.and_then(|m| m.seen.get(field)).is_some_and(|seen| *seen > reported_before));
+            if values.is_empty() {
+                return;
+            }
             let before: Vec<(String, Option<Value>)> = values
                 .keys()
+                .filter(|_| unproven)
                 .map(|property| {
                     let earlier = model.and_then(|m| m.unproven.get(property).cloned());
                     let before = earlier.unwrap_or_else(|| model.and_then(|m| m.values.get(property).cloned()));

@@ -212,7 +212,7 @@ fn read(config: serde_json::Value) -> Verdict {
 struct StartFails;
 impl Startable for StartFails {
     fn describe(&self) -> DriverDescription {
-        DriverDescription { info: crate::DriverInfo::default(), policy: Box::new(crate::RequestPolicy::Unfenced) }
+        DriverDescription { observer: None, info: crate::DriverInfo::default(), policy: Box::new(crate::RequestPolicy::Unfenced) }
     }
     fn start(
         self: Box<Self>,
@@ -348,4 +348,44 @@ fn this_processs_config() {
         panic!("not this process's");
     };
     assert_eq!(a, b, "the same Config written in another order was a change");
+}
+
+#[test]
+fn r1_no_worker_ingress_publishes_no_answer_state() {
+    for phase in [None, Some(Phase::Disabled), Some(Phase::Live), Some(Phase::Stopping { step: Step::Worker, then: Then::Disable })] {
+        let mut host = lifecycle();
+        let topics = Topics::new("T", "Lamp").unwrap();
+        let device = Arc::new(Device {
+            topics: topics.clone(),
+            commands: Vec::new().into(),
+            mailbox: Mailbox::new(),
+            reports: Reports::new(),
+            tag: Some("host".into()),
+            request_lifetime_limit: None,
+            span: Span::none(),
+        });
+        device.mailbox.bind_reports(&device.reports);
+        let mut instance = Instance::new("Lamp", topics, Want::Broken);
+        instance.rt = phase.map(|phase| Rt {
+            id: 1,
+            device: device.clone(),
+            phase,
+            worker: false,
+            read: Sub::Granted,
+            setup: Sub::Granted,
+            requests: Sub::Granted,
+            bootstrapped: true,
+            unsubscribing: 0,
+        });
+        host.instances.insert("Lamp".into(), instance);
+        let mut outputs = Outputs::new();
+        let topic = device.topics.desired_target("t1");
+        let packet = Publish::new(topic.clone(), rumqttc::v5::mqttbytes::QoS::AtLeastOnce, br#"{"f1":1}"#.to_vec(), None);
+        host.route_instance(&mut outputs, "Lamp", &topic, &packet, Instant::now(), false);
+        assert!(outputs.outbox.drain(Part::Model).is_empty(), "no-worker terminal routing publishes no State");
+        assert!(device.reports.model().states.is_empty(), "no-worker ingress never creates a model");
+        assert!(device.mailbox.drain_values().is_empty(), "failed, disabled, stopping and absent workers admit no target write");
+        device.mailbox.connected();
+        assert!(device.mailbox.try_take().is_none(), "no-worker terminal routing leaves no latent answer");
+    }
 }

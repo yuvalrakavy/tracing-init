@@ -185,8 +185,7 @@ async fn the_outage_conflict_after_a_bridge_restart_uses_the_read_back() {
     assert!(h.stop().await);
 }
 
-/// A target-level write reaches `apply` once, with all its values — its property copies, which the
-/// Store publishes next, are not applied again.
+/// A single target-level Desired reaches apply once with all its values.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_target_level_write_reaches_apply_once_with_all_values() {
     let h = Harness::start_with("atomic", acknowledged(), quick_timing(), up_at_20).await;
@@ -603,28 +602,6 @@ async fn a_targets_config_is_configured_before_its_held_values_are_applied() {
     assert!(h.stop().await);
 }
 
-/// A target-level write's property copies — the Store publishes them retained right after it —
-/// arriving after the write was applied are skipped within the copy window (60 s), so the device
-/// sees the values once (review MINOR 15).
-#[tokio::test(flavor = "multi_thread")]
-async fn a_target_writes_copies_arriving_after_its_apply_are_skipped() {
-    let h = Harness::start_with("copies", acknowledged(), quick_timing(), up_at_20).await;
-    assert!(connected(&h).await);
-    let req = Req { expiry: Some(60), conflict: Some("DeviceWins") };
-    assert!(h.broker.publish(
-        &h.topics.desired_target("t1"),
-        json!({"power": true, "temp": 22}).to_string(),
-        &SendOptions::default().expiry(60)
-    ));
-    assert!(h.eventually(bound(), |h| !h.device.applies().is_empty()).await, "the target write was never applied");
-    h.settle(Duration::from_millis(100)).await;
-    assert!(h.desire("t1", "power", json!(true), req));
-    assert!(h.desire("t1", "temp", json!(22), req));
-    h.settle(SETTLE).await;
-    assert_eq!(h.device.applies().len(), 1, "a property copy arriving after the target write was applied again: {:?}", h.device.applies());
-    assert!(h.stop().await);
-}
-
 /// For a device already up when the retained requests arrive, a target's retained config still
 /// reaches `configure` before its retained value reaches `apply`: `Config` is subscribed first, so
 /// its replay is queued ahead (review M4).
@@ -710,4 +687,87 @@ async fn a_request_superseded_in_one_session_is_not_applied_on_the_next_replay()
     h.settle(Duration::from_millis(800)).await;
     assert_eq!(h.device.get("t1", "temp"), Some(json!(18)), "the change at the device was reverted by a replay already superseded");
     assert!(h.stop().await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn r1_idle_session_publishes_one_retained_answer_per_outcome() {
+    let h = Harness::start_with("quiet-answer", acknowledged(), quick_timing(), up_at_20).await;
+    let topic = h.topics.state("t1");
+    assert!(h.eventually(bound(), |h| h.state("t1").is_some()).await, "initial model is on the broker before the unchanged write");
+    for (index, failure) in [None, Some(Answer::RefuseProperty("power")), Some(Answer::Rejected)].into_iter().enumerate() {
+        let previous = h.published(&topic).len();
+        let reads = h.device.calls_of(Op::Read).len();
+        if let Some(answer) = failure {
+            h.device.answer_times(Op::Apply, Some("t1"), answer, 1);
+        }
+        let id = format!("{index:064x}");
+        assert!(
+            h.broker.publish(
+                &h.topics.desired_target("t1"),
+                r#"{"temp":20,"power":false}"#,
+                &SendOptions::default().expiry(30).user_property("request-id", &id)
+            ),
+            "target packet reaches the subscribed worker"
+        );
+        assert!(
+            h.eventually(bound(), |h| h.published(&topic).len() > previous).await,
+            "an unchanged terminal outcome wakes the idle session"
+        );
+        assert_eq!(h.device.calls_of(Op::Read).len(), reads + 1, "one answer read follows each terminal outcome");
+        let published = h.published(&topic);
+        assert_eq!(published.len(), previous + 1, "one retained State follows the clean seal");
+        assert!(published[previous].retain, "answer State is retained on the broker");
+        assert!(published[previous].user_property("request-id").is_none(), "State omits request-id");
+    }
+    assert!(h.stop().await, "the answered bridge stops normally");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn r1_a_timed_out_answer_survives_repeated_link_flaps() {
+    let h = Harness::start_with("answer-flaps", acknowledged(), quick_timing(), up_at_20).await;
+    assert!(h.eventually(bound(), |h| h.state("t1").is_some()).await, "initial model precedes the target request");
+    h.device.answer_times(Op::Read, Some("t1"), Answer::Hang, 2);
+    let before = h.device.calls_of(Op::Connect).len();
+    assert!(h.desire_many("t1", json!({"temp":30}), Req { expiry: Some(30), conflict: None }), "one target packet creates the obligation");
+    assert!(
+        h.eventually(bound(), |h| h.device.calls_of(Op::Read).iter().filter(|c| c.target.as_deref() == Some("t1")).count() >= 3).await,
+        "each missed answer deadline returns the read to catch-up"
+    );
+    assert!(
+        h.eventually(bound(), |h| h.state("t1").is_some_and(|s| s["temp"] == 30)).await,
+        "recovered answer publishes the post-write State"
+    );
+    assert_eq!(h.device.calls_of(Op::Connect).len(), before + 2, "two missed deadlines make two new device links");
+    assert_eq!(h.device.applies().len(), 1, "a retry of the answer never repeats the acknowledged write");
+    assert_eq!(
+        h.device.calls_of(Op::Read).iter().filter(|c| c.target.as_deref() == Some("t1")).count(),
+        3,
+        "one successful answer discharges the obligation"
+    );
+    assert!(h.stop().await, "bridge with a recovered answer stops normally");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn r1_shutdown_refuses_the_held_target_with_its_original_id() {
+    let mut h = Harness::start_with("shutdown-held", acknowledged(), quick_timing(), down_at_20).await;
+    let id = "cd".repeat(32);
+    assert!(
+        h.broker.publish(
+            &h.topics.desired_target("t1"),
+            r#"{"temp":22}"#,
+            &SendOptions::default().expiry(30).user_property("request-id", &id)
+        ),
+        "session receives a target request during the device outage"
+    );
+    // A following refresh refusal proves the session has processed the preceding Desired packet.
+    let reply = "Store/replies/shutdown-held";
+    assert!(h.command(json!({"command":"refresh"}), Some((reply, b"seen"))), "refresh reaches the session behind the write");
+    assert!(h.eventually(bound(), |h| !h.published(reply).is_empty()).await, "session processes the held write before shutdown");
+    assert!(h.stop_bridge().await, "shutdown completes its flush");
+    let errors: Vec<_> = h.published(&h.topics.error()).into_iter().filter(|r| r.user_property("request-id") == Some(&id)).collect();
+    assert_eq!(errors.len(), 1, "shutdown flushes one refusal for the held target write");
+    let error: Value = serde_json::from_slice(&errors[0].payload).unwrap();
+    assert_eq!(error["request-id"], id, "shutdown keeps the drained request identity in the Error body");
+    assert_eq!(error["reason"], "refused", "shutdown refuses an unapplied value");
+    assert!(h.published(&h.topics.state("t1")).is_empty(), "no worker answer State is fabricated at shutdown");
 }

@@ -2,14 +2,49 @@
 use crate::driver::{CommandCall, PropertyMap, TargetState, Value};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct DriverDescription {
+    pub observer: Option<Box<dyn crate::AnswerObserver>>,
     pub info: crate::DriverInfo,
     pub policy: Box<RequestPolicy>,
 }
 impl DriverDescription {
     pub fn new(driver: &impl crate::DeviceDriver) -> Self {
-        Self { info: driver.info(), policy: Box::new(driver.request_policy()) }
+        Self { observer: driver.answer_observer(), info: driver.info(), policy: Box::new(driver.request_policy()) }
+    }
+}
+
+/// Source ordering for a sampled field, monotone across link reconnects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FieldOrder {
+    /// Order of this wire sample.
+    pub sample_seq: u64,
+    /// Order of the most recent value transition at the source.
+    pub change_seq: u64,
+}
+
+/// Only the mapping and observation authority needed to serve a queued Answer.
+#[derive(Debug, Clone, Default)]
+pub struct AuthorityLease {
+    target_generation: Option<String>,
+    observation: Option<std::sync::Arc<()>>,
+}
+
+impl PartialEq for AuthorityLease {
+    fn eq(&self, other: &Self) -> bool {
+        self.target_generation == other.target_generation
+            && self.observation.as_ref().map(std::sync::Arc::as_ptr) == other.observation.as_ref().map(std::sync::Arc::as_ptr)
+    }
+}
+impl Eq for AuthorityLease {}
+
+impl AuthorityLease {
+    pub(crate) fn context(&self) -> RequestContext {
+        let context = RequestContext { target_generation: self.target_generation.clone(), metadata: None };
+        match &self.observation {
+            Some(lease) => context.with_observation(lease.clone()),
+            None => context,
+        }
     }
 }
 
@@ -21,6 +56,7 @@ pub struct RequestContext {
 }
 #[derive(Debug, Clone, Default)]
 struct RequestMetadata {
+    field_order: Option<BTreeMap<String, FieldOrder>>,
     parent: Option<String>,
     trace_captured: bool,
     deadline: Option<std::time::Instant>,
@@ -55,6 +91,21 @@ pub(crate) fn valid_traceparent(parent: &str) -> bool {
     parent.len() <= 512 && tracing_init::traceparent::set_remote_parent(&tracing::Span::none(), parent)
 }
 impl RequestContext {
+    /// Attach source order to the fields sampled in this observation.
+    pub fn with_field_order(mut self, order: BTreeMap<String, FieldOrder>) -> Self {
+        self.metadata_mut().field_order = Some(order);
+        self
+    }
+    /// Source order, if the driver stamps its observations.
+    pub fn field_order(&self) -> Option<&BTreeMap<String, FieldOrder>> {
+        self.metadata.as_ref()?.field_order.as_ref()
+    }
+    pub(crate) fn authority(&self) -> AuthorityLease {
+        AuthorityLease {
+            target_generation: self.target_generation.clone(),
+            observation: self.metadata.as_ref().and_then(|m| m.observation.clone()),
+        }
+    }
     pub(crate) fn discovered(mut self, generation: &str, observation: std::sync::Arc<()>) -> Self {
         self.target_generation = Some(generation.to_owned());
         self.with_observation(observation)
@@ -67,8 +118,17 @@ impl RequestContext {
         self
     }
     pub(crate) fn observing(mut self, source: &Self) -> Self {
-        self.metadata_mut().observation = source.metadata.as_ref().and_then(|metadata| metadata.observation.clone());
+        if let Some(lease) = source.metadata.as_ref().and_then(|metadata| metadata.observation.as_ref()) {
+            self.metadata_mut().observation = Some(lease.clone());
+        }
         self
+    }
+    // Both the read and its returned sample must belong to the same model lifetime.
+    pub(crate) fn sample_under(self, read: &Self) -> Option<Self> {
+        if read.metadata.as_ref().and_then(|m| m.observation.as_ref()).is_some_and(|lease| !self.observation_is_current(lease)) {
+            return None;
+        }
+        Some(self.observing(read))
     }
     pub(crate) fn observation_is_current(&self, current: &std::sync::Arc<()>) -> bool {
         self.metadata

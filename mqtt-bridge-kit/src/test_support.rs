@@ -228,3 +228,36 @@ impl Visit for Fields {
         self.0.insert(field.name().to_owned(), format!("{value:?}"));
     }
 }
+
+#[derive(Default)]
+pub(crate) struct Coverage {
+    covered: Option<String>,
+    overtaken: bool,
+}
+impl crate::AnswerObserver for Coverage {
+    fn answered_fields(&self) -> &[&str] {
+        &["f1"]
+    }
+    fn on_answer(&mut self, _: &str, answered: &[(&str, &str)]) {
+        for &(field, id) in answered {
+            assert_eq!(field, "f1", "only allowlisted fields earn coverage");
+            self.covered = Some(id.to_owned());
+            self.overtaken = false;
+        }
+    }
+    fn on_merge(&mut self, _: &str, changed: &[&str]) -> bool {
+        assert!(changed.iter().all(|field| *field == "f1"), "unlisted field changes do not invoke the coverage observer");
+        if self.covered.is_some() && changed.contains(&"f1") {
+            self.overtaken = true;
+            true
+        } else {
+            false
+        }
+    }
+    fn on_target_reset(&mut self, _: &str) {
+        self.covered = None;
+    }
+    fn format_state_properties(&self, _: &str) -> Vec<(String, String)> {
+        self.covered.iter().map(|id| ("coverage".into(), format!("{id}/{}", self.overtaken))).collect()
+    }
+}

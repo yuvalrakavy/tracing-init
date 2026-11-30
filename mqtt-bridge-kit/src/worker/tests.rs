@@ -735,3 +735,5 @@ fn a_device_that_drops_right_after_its_catch_up_is_one_outage() {
     let recovered = log.of_kind("device_recovered");
     assert!(recovered.len() == 1 && recovered[0].field("applied") == Some("3"), "{:#?}", log.records());
 }
+
+mod answers;

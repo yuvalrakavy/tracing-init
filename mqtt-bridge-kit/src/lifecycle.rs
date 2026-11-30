@@ -672,6 +672,7 @@ impl Lifecycle {
         if let Some(recovery) = &self.recovery {
             recovery.bind_mailbox(&device.mailbox)?;
         }
+        device.mailbox.install_observer(&device.reports, info.observer);
         device.reports.install_policy(*info.policy);
         self.spawner.start(FIXED_ID, name, false, driver, info.info, device.mailbox.clone(), device.reports.clone(), span)?;
         self.insert_fixed(outputs, device);
@@ -2331,6 +2332,7 @@ impl Lifecycle {
             return Ok(());
         };
         let _ = rt.device.commands.set(ready.info.info.commands.clone());
+        rt.device.mailbox.install_observer(&rt.device.reports, ready.info.observer);
         rt.device.reports.install_policy(*ready.info.policy);
         let device = rt.device.clone();
         match self.spawner.start(
@@ -2401,15 +2403,13 @@ impl Lifecycle {
         };
         rt.worker = false;
         let device = &rt.device;
-        crate::worker::report_refused(&device.reports, device.mailbox.disconnected(), STOPPED_BEFORE);
-        let (reason, error) = match then {
-            Then::Successor => (Reason::Superseded, "the instance's Config changed: a new device serves it, from its own replay"),
-            Then::Disable => (Reason::Refused, "the instance was disabled before the request was applied"),
-            Then::Release { .. } => (Reason::Refused, "the instance was deleted or moved before the request was applied"),
+        let error = match then {
+            Then::Successor => "the instance's Config changed before the request was applied",
+            Then::Disable => "the instance was disabled before the request was applied",
+            Then::Release { .. } => "the instance was deleted or moved before the request was applied",
         };
-        for value in device.mailbox.drain_values() {
-            device.reports.request_error(ErrorReport::new(reason, error).target(Some(&value.target)).property(&value.property));
-        }
+        crate::worker::report_disconnect(&device.reports, device.mailbox.disconnected(), STOPPED_BEFORE);
+        device.mailbox.refuse_drained(&device.reports, error);
         rt.phase = Phase::Stopping { step: Step::Retire, then };
         // Its retirement output is frozen now — finite: what its reports hold goes into its slot's
         // batch, and the retirement waits for that batch alone. Later requests' terminal answers go
@@ -2688,7 +2688,7 @@ fn terminal(device: &Device, outputs: &mut Outputs, topic: &str, publish: &Publi
     let payload = &publish.payload[..];
     let context = wire::request_context(publish.properties.as_ref()).unwrap_or_else(|_| wire::trace_context(publish.properties.as_ref()));
     let error = |outputs: &mut Outputs, report: ErrorReport| {
-        outputs.queue_outbox(Part::Answers, Out::new(device.topics.error(), false, report.encode(), None, None).context(&context));
+        outputs.queue_outbox(Part::Answers, Out::error(device.topics.error(), &report.context(&context)));
     };
     match device.topics.parse(topic) {
         Inbound::Command => {

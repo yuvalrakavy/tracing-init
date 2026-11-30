@@ -295,6 +295,26 @@ impl Default for DriverInfo {
     }
 }
 
+/// Independently owned State coverage. Callbacks run synchronously under the model lock.
+pub trait AnswerObserver: Send + 'static {
+    /// Fixed, bounded set of field names for which admission retains request IDs.
+    fn answered_fields(&self) -> &[&str];
+    /// A post-outcome observation verified these field and request-ID pairs.
+    fn on_answer(&mut self, target: &str, answered: &[(&str, &str)]);
+    /// Fields changed or disappeared. Return true when State properties need republishing.
+    fn on_merge(&mut self, target: &str, changed_fields: &[&str]) -> bool;
+    /// Forget coverage for the removed or replaced model.
+    fn on_target_reset(&mut self, target: &str);
+    /// MQTT-valid user properties for the sealed version of this target.
+    fn format_state_properties(&self, target: &str) -> Vec<(String, String)>;
+}
+
+impl std::fmt::Debug for dyn AnswerObserver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AnswerObserver")
+    }
+}
+
 /// A device driver (spec §6): the one object a bridge writes. The runtime owns everything around
 /// it (see the crate documentation) and calls it from one task at a time, so a protocol that needs
 /// strict sequencing gets it for free. The driver runs on a thread of its own with a
@@ -334,6 +354,11 @@ pub trait DeviceDriver: Send + 'static {
     /// I/O): one that does not return cannot hold up a stop, but the bridge does not start.
     fn info(&self) -> DriverInfo;
 
+    /// Install independently owned request coverage, captured once at construction.
+    fn answer_observer(&self) -> Option<Box<dyn AnswerObserver>> {
+        None
+    }
+
     /// Original inventory mapping versions, captured once alongside [`Self::info`].
     /// Pure and quick, with no I/O. Fencing currently requires a fixed [`crate::Bridge`];
     /// a dynamic Host factory returning Fenced is rejected before its driver starts.
@@ -369,7 +394,7 @@ pub trait DeviceDriver: Send + 'static {
 
     /// Read the device and return the observed state: the bridge publishes it as `State` and
     /// uses it as proof of life. Called after connecting, every [`Timing::poll`], for `refresh`
-    /// and before the runtime resolves outage conflicts. Read the device, never a cache.
+    /// and to resolve outage conflicts or answer target-level Desired. Read the device, never a cache.
     ///
     /// A [`Scope::Target`] read returns that target; `All` returns every target the device has
     /// (the runtime never withdraws a target by its absence: a target gone from the device is withdrawn
@@ -387,7 +412,7 @@ pub trait DeviceDriver: Send + 'static {
             .map(|states| states.into_iter().map(|state| ContextualState::new(state, RequestContext::default())).collect())
     }
 
-    /// Read for an original queued refresh or individual conflict check. Drivers
+    /// Read for a queued refresh, conflict check, or quiet target Answer. Drivers
     /// crossing another queue can carry this cause explicitly, including its
     /// captured trace absence. Observation generations still come from actual
     /// device mapping resolution, never by restamping with the request token.

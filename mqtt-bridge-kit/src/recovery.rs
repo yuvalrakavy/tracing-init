@@ -553,7 +553,9 @@ mod tests {
         assert_eq!(output.states[0].2.traceparent(), Some(trace), "recovery model lost the initiating request's cause");
         assert_eq!(output.states[0].2.generation(), Some("generation.a"), "the old request token relabeled recovery output");
         assert!(output.errors.is_empty());
-        assert!(output.answer_errors.is_empty());
+        assert_eq!(output.answer_errors.len(), 1, "the retired queued value gets a terminal refusal");
+        assert_eq!(output.answer_errors[0].reason, crate::wire::Reason::Refused, "retired values are refused");
+        assert_eq!(output.answer_errors[0].property.as_deref(), Some("level"), "retirement identifies the unapplied field");
     }
 
     #[tokio::test]
