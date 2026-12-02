@@ -478,11 +478,14 @@ the end-to-end trace, set `LOGMON_TEST_SELECTOR=trace_id` on the wrapper to
 produce cases that support `load_case(scope="focus")`. The default selector
 `test_attempt_id` also counts process work that adopts an external trace.
 
-When a test asserts on tracing events, use a native test attribute and call
-`logmon_test_runtime::begin_with_layer` before creating spans or spawning work.
-Pass the returned attempt to `logmon_test_runtime::instrument` around the async
-test body. The assertion layer and Logmon then share one subscriber registry.
-The assertion layer also runs when the test is launched without Logmon.
+When a test asserts on tracing events, run it in its own nextest process with
+a native test attribute. Call `tracing_init::logmon_test_runtime::begin_with_layer`
+once before creating spans or spawning work. This installs the assertion layer
+as part of the global subscriber even when Logmon is disabled or unavailable.
+It returns `Ok(Some(attempt))` with telemetry enabled and `Ok(None)` when only
+assertion capture is available. Keep the attempt alive for the test body. Pass
+it to `logmon_test_runtime::instrument` for an async body. For synchronous tests,
+enter `attempt.span` for the body when the attempt is present.
 
 `LOGMON_TEST_GELF_ADDR` selects the UDP destination (default `127.0.0.1:12201`).
 `LOGMON_TEST_OTLP_ENDPOINT` selects the OTLP/HTTP base URL (default

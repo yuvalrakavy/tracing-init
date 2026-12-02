@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Logmon test assertion layers.** `logmon_test_runtime::begin_with_layer` installs an assertion
+  layer on the same subscriber as the test's logs and spans.
 - **`lock-order`: `sync::Condvar`** for its std `Mutex`. A wait gives up the guard's class,
   checks the re-acquisition's order against what the thread still holds BEFORE waiting (std
   re-takes the mutex before `wait` returns, so a later check would come too late), and takes

@@ -54,6 +54,8 @@ impl SpanExporter for AttemptExporter {
     }
 }
 
+/// Keeps an attempt's root span and exporter alive until the test finishes.
+#[must_use = "keep the attempt alive until the test body finishes"]
 pub struct Attempt {
     pub span: Span,
     provider: SdkTracerProvider,
@@ -66,9 +68,9 @@ impl Drop for Attempt {
     }
 }
 
+#[doc(hidden)]
 pub fn begin(name: &'static str) -> Option<Attempt> {
-    let id = std::env::var("LOGMON_TEST_TRACE_ID").ok()?;
-    let result = install(name, &id, Identity::new());
+    let result = install(name, Identity::new(), configured_telemetry()?);
     if let Err(e) = &result {
         eprintln!("logmon test instrumentation unavailable: {e}");
     }
@@ -76,8 +78,9 @@ pub fn begin(name: &'static str) -> Option<Attempt> {
 }
 
 /// Start an attempt with an assertion layer on the same registry as Logmon.
-/// Without the nextest wrapper, install the assertion layer on its own registry.
-/// Call once in a test process, before spawning tasks or creating spans.
+/// If Logmon is absent or its exporters cannot be configured, install the assertion
+/// layer by itself and return `Ok(None)`. An existing global subscriber is an error.
+/// Call once per isolated test process before spawning tasks or creating spans.
 pub fn begin_with_layer<L>(
     name: &'static str,
     layer: L,
@@ -85,20 +88,25 @@ pub fn begin_with_layer<L>(
 where
     L: Layer<Registry> + Send + Sync + 'static,
 {
-    match std::env::var("LOGMON_TEST_TRACE_ID") {
-        Ok(id) => install(name, &id, layer).map(Some),
-        Err(std::env::VarError::NotPresent) => {
-            tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer))?;
-            Ok(None)
+    if let Some(telemetry) = configured_telemetry() {
+        return install(name, layer, telemetry).map(Some);
+    }
+    tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer))?;
+    Ok(None)
+}
+
+fn configured_telemetry() -> Option<(GelfLayer, SdkTracerProvider)> {
+    let id = std::env::var("LOGMON_TEST_TRACE_ID").ok()?;
+    match telemetry(&id) {
+        Ok(telemetry) => Some(telemetry),
+        Err(error) => {
+            eprintln!("logmon test instrumentation unavailable: {error}");
+            None
         }
-        Err(error) => Err(error.into()),
     }
 }
 
-fn install<L>(name: &'static str, id: &str, layer: L) -> Result<Attempt, Box<dyn std::error::Error>>
-where
-    L: Layer<Registry> + Send + Sync + 'static,
-{
+fn telemetry(id: &str) -> Result<(GelfLayer, SdkTracerProvider), Box<dyn std::error::Error>> {
     let trace = TraceId::from_hex(id)?;
     if id.len() != 32 || trace == TraceId::INVALID {
         return Err("LOGMON_TEST_TRACE_ID must be 32 nonzero hexadecimal digits".into());
@@ -125,6 +133,17 @@ where
         })
         .with_batch_exporter(exporter)
         .build();
+    Ok((gelf, provider))
+}
+
+fn install<L>(
+    name: &'static str,
+    layer: L,
+    (gelf, provider): (GelfLayer, SdkTracerProvider),
+) -> Result<Attempt, Box<dyn std::error::Error>>
+where
+    L: Layer<Registry> + Send + Sync + 'static,
+{
     let tracer = provider.tracer("rust-test");
     // A normal INFO threshold prevents exporter-internal debug logs from recursively producing telemetry.
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
@@ -145,6 +164,7 @@ where
     })
 }
 
+/// Run the async test body inside its Logmon root span when telemetry is enabled.
 pub async fn instrument<F: Future>(future: F, attempt: &Option<Attempt>) -> F::Output {
     match attempt {
         Some(attempt) => future.instrument(attempt.span.clone()).await,
