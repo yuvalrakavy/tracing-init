@@ -475,6 +475,12 @@ when the test returns or unwinds. Each GELF record and OTLP span carries
 use the supplied trace ID. Explicitly propagated external parent contexts keep
 their own native trace ID and the same attempt attribute.
 
+When a test asserts on tracing events, use a native test attribute and call
+`logmon_test_runtime::begin_with_layer` before creating spans or spawning work.
+Pass the returned attempt to `logmon_test_runtime::instrument` around the async
+test body. The assertion layer and Logmon then share one subscriber registry.
+The assertion layer also runs when the test is launched without Logmon.
+
 `LOGMON_TEST_GELF_ADDR` selects the UDP destination (default `127.0.0.1:12201`).
 `LOGMON_TEST_OTLP_ENDPOINT` selects the OTLP/HTTP base URL (default
 `http://127.0.0.1:4318`). The default level is INFO and `RUST_LOG` controls the

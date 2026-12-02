@@ -12,7 +12,10 @@ use opentelemetry_sdk::{
 };
 use std::{future::Future, time::Duration};
 use tracing::{Instrument, Span};
-use tracing_subscriber::{layer::SubscriberExt, EnvFilter, Layer};
+use tracing_subscriber::{
+    layer::{Identity, SubscriberExt},
+    EnvFilter, Layer, Registry,
+};
 
 #[derive(Debug)]
 struct AttemptIds {
@@ -65,14 +68,37 @@ impl Drop for Attempt {
 
 pub fn begin(name: &'static str) -> Option<Attempt> {
     let id = std::env::var("LOGMON_TEST_TRACE_ID").ok()?;
-    let result = install(name, &id);
+    let result = install(name, &id, Identity::new());
     if let Err(e) = &result {
         eprintln!("logmon test instrumentation unavailable: {e}");
     }
     result.ok()
 }
 
-fn install(name: &'static str, id: &str) -> Result<Attempt, Box<dyn std::error::Error>> {
+/// Start an attempt with an assertion layer on the same registry as Logmon.
+/// Without the nextest wrapper, install the assertion layer on its own registry.
+/// Call once in a test process, before spawning tasks or creating spans.
+pub fn begin_with_layer<L>(
+    name: &'static str,
+    layer: L,
+) -> Result<Option<Attempt>, Box<dyn std::error::Error>>
+where
+    L: Layer<Registry> + Send + Sync + 'static,
+{
+    match std::env::var("LOGMON_TEST_TRACE_ID") {
+        Ok(id) => install(name, &id, layer).map(Some),
+        Err(std::env::VarError::NotPresent) => {
+            tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer))?;
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn install<L>(name: &'static str, id: &str, layer: L) -> Result<Attempt, Box<dyn std::error::Error>>
+where
+    L: Layer<Registry> + Send + Sync + 'static,
+{
     let trace = TraceId::from_hex(id)?;
     if id.len() != 32 || trace == TraceId::INVALID {
         return Err("LOGMON_TEST_TRACE_ID must be 32 nonzero hexadecimal digits".into());
@@ -104,6 +130,7 @@ fn install(name: &'static str, id: &str) -> Result<Attempt, Box<dyn std::error::
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing::subscriber::set_global_default(
         tracing_subscriber::registry()
+            .with(layer)
             .with(gelf.with_filter(filter.clone()))
             .with(
                 tracing_opentelemetry::layer()
