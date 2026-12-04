@@ -1,4 +1,5 @@
 mod lifecycle;
+mod stacks;
 
 use chrono::Utc;
 use lifecycle::Run;
@@ -132,6 +133,10 @@ async fn wrap(mut run: Run, argv: Vec<OsString>) -> io::Result<ExitStatus> {
             return Err(e);
         }
     };
+    let pid = child.id();
+    let spawned = std::time::Instant::now();
+    let watch = stacks::Watch::from_env();
+    let mut stacks = None;
     let mut stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
     let mut out = Output::default();
@@ -145,9 +150,22 @@ async fn wrap(mut run: Run, argv: Vec<OsString>) -> io::Result<ExitStatus> {
         tokio::pin!(out_future, err_future);
         let wait = wait_child(&mut child);
         tokio::pin!(wait);
+        // Sample a test that outlives the driver's age once, while still forwarding its output.
+        let (name, execution) = (run.name.clone(), id.clone());
+        let watchdog = async {
+            match (&watch, pid) {
+                (Some(w), Some(pid)) => {
+                    tokio::time::sleep(w.after).await;
+                    w.sample(&name, &execution, pid, spawned.elapsed()).await
+                }
+                _ => std::future::pending().await,
+            }
+        };
+        tokio::pin!(watchdog);
         loop {
             tokio::select! {
                 s=&mut wait=>{status=s?;break;},
+                v=&mut watchdog, if stacks.is_none()=>stacks=Some(v),
                 _=&mut out_future, if !stdout_done=>stdout_done=true,
                 _=&mut err_future, if !stderr_done=>stderr_done=true,
             }
@@ -194,6 +212,9 @@ async fn wrap(mut run: Run, argv: Vec<OsString>) -> io::Result<ExitStatus> {
             "stdout_bytes":out.bytes,"stderr_bytes":err.bytes,
             "stdout_truncated":out.bytes>TAIL_BYTES as u64 || !stdout_done,"stderr_truncated":err.bytes>TAIL_BYTES as u64 || !stderr_done,
             "exit_code":status.code(),"signal":status.signal(),"nextest_attempt_id":env::var("NEXTEST_ATTEMPT_ID").ok()});
+        if let Some(stacks) = stacks {
+            event["fields"]["stacks"] = stacks;
+        }
     }
     run.report(false, &event).await;
     Ok(status)

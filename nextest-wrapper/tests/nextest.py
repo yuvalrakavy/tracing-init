@@ -26,6 +26,11 @@ with tempfile.TemporaryDirectory(prefix="nextest-logmon-") as scratch:
 #[test] fn long_sleep() {
     std::thread::sleep(std::time::Duration::from_secs(10));
 }
+#[inline(never)] fn parked_for_the_stack_sample() {
+    loop { std::thread::park(); }
+}
+#[test] fn hangs_for_ever() { parked_for_the_stack_sample(); }
+#[test] fn quick_with_watchdog() {}
 #[test] fn failing() {
     use std::io::Write;
     std::io::stdout().write_all(b"forwarded-stdout\n").unwrap();
@@ -41,7 +46,9 @@ with tempfile.TemporaryDirectory(prefix="nextest-logmon-") as scratch:
     with (root/".config/nextest.toml").open("a") as config:
         config.write('\n[profile.default]\nleak-timeout={period="50ms",result="fail"}\n'
                      '[[profile.default.overrides]]\nfilter="test(long_sleep)"\n'
-                     'slow-timeout={period="300ms",terminate-after=1,grace-period="1s"}\n')
+                     'slow-timeout={period="300ms",terminate-after=1,grace-period="1s"}\n'
+                     '[[profile.default.overrides]]\nfilter="test(hangs_for_ever)"\n'
+                     'slow-timeout={period="20s",terminate-after=1,grace-period="2s"}\n')
     env = dict(os.environ, STORE_TEST_LOG_ESTIMATES_PATH=str(estimates),STORE_TEST_LOG_TIMEOUTS_PATH=str(estimates), LOGMON_BROKER_SOCKET=str(root / "absent.sock"),
                LOGMON_CONFIG_DIR=str(root / "absent-config"),
                STORE_TEST_LOG_RUN_ID="fixture",STORE_TEST_LOG_EVENTS_PATH=str(root / "journal"))
@@ -73,4 +80,19 @@ with tempfile.TemporaryDirectory(prefix="nextest-logmon-") as scratch:
         result=subprocess.run(["cargo","nextest","run","--offline","-E",f"test({name})"],cwd=root,
                               env=env,capture_output=True,timeout=12)
         assert result.returncode==100 and expected in result.stderr, (result.returncode,result.stderr[-900:])
+    # A hung test's stacks are sampled once at STORE_TEST_LOG_STACKS_AFTER_MS, before nextest ends
+    # it (nextest signals the whole process group, so the end is too late); a quick test leaves none.
+    stacks=root/"stacks"
+    watch=dict(env,STORE_TEST_LOG_STACKS_AFTER_MS="1500",STORE_TEST_LOG_STACKS_DIR=str(stacks))
+    result=subprocess.run(["cargo","nextest","run","--offline","-E","test(hangs_for_ever) | test(quick_with_watchdog)"],
+                          cwd=root,env=watch,capture_output=True,timeout=90)
+    assert result.returncode==100 and b"TIMEOUT" in result.stderr, (result.returncode,result.stderr[-900:])
+    files=sorted(stacks.glob("*.txt")) if stacks.is_dir() else []
+    assert len(files)==1 and "hangs_for_ever" in files[0].name, ("one stacks file, for the hung test", files)
+    text=files[0].read_text(errors="replace")
+    assert "parked_for_the_stack_sample" in text, ("the sample names the parked function", text[:1500])
+    hung=[json.loads(l)["event"] for l in (root/"journal").read_text().splitlines()
+          if json.loads(l).get("event",{}).get("name","").endswith("hangs_for_ever")][-1]
+    assert hung["verdict"]=="ABORTED" and hung["fields"]["stacks"]["path"]==str(files[0]), hung.get("fields",{}).get("stacks")
+    assert hung["fields"]["stacks"]["status"]=="ok", hung["fields"]["stacks"]
     print("nextest: timeout, leaked descriptor, pass, failed retries, fresh identities, output bounds, breaker and signal verified")

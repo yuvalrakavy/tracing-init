@@ -46,6 +46,23 @@ After the driver opens a logmon test-log, launch nextest with these variables:
 | `STORE_TEST_LOG_ACK_TIMEOUT_MS` | Deadline covering SDK connection, send and acknowledgement. Default 100 ms for both start and end. |
 | `STORE_TEST_LOG_ESTIMATES_PATH` / `STORE_TEST_LOG_TIMEOUTS_PATH` | Optional JSON objects mapping stable Rust names to estimated duration or hard timeout in milliseconds. |
 | `STORE_TEST_LOG_RERUN_OF` | The original execution ID when the nightly runs a red test in isolation. |
+| `STORE_TEST_LOG_STACKS_AFTER_MS` | Optional. Age of the test process at which the wrapper samples every thread's stack, once. Unset or 0: no sample. Choose it before nextest's terminate (`slow-timeout` period x `terminate-after`) by more than two minutes. |
+| `STORE_TEST_LOG_STACKS_DIR` | Directory for the sample. Defaults to `stacks/` beside the journal. |
+
+### Stacks of a hung test
+
+nextest ends a test that outlives its `slow-timeout` by signalling the test's whole process group,
+so the test binary is gone before anything sampled on that signal could look at it. With
+`STORE_TEST_LOG_STACKS_AFTER_MS` set, the wrapper samples the test binary once at that age, while it
+keeps forwarding the test's output, and writes `<dir>/<name, path-safe>-<execution id>.txt`. The
+file starts with the test name, pid, age, sampler command and its status. The sampler is the first
+one on PATH: macOS `sample <pid> 2`, then `eu-stack -p <pid>`, then
+`gdb -p <pid> -batch -ex 'thread apply all bt'`. On Linux the file also lists each thread's name,
+state and kernel wait channel from `/proc`, which stays readable when ptrace is refused (for example
+`kernel.yama.ptrace_scope=1`, where the sampler is not the test's ancestor). With no sampler, or one
+that fails, the file says so and keeps the sampler's stderr. A sampler run is bounded at 120 s and
+never changes the test's verdict. When the test then fails or is ended, its end event carries
+`fields.stacks = {path, sampler, status}`. Only the test binary is sampled, not processes it starts.
 
 ```sh
 cargo nextest run --profile nightly-logmon
