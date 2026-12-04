@@ -2,6 +2,7 @@
 """Exercise a real nextest run-wrapper hook against an unavailable daemon."""
 import json
 import os
+import re
 from pathlib import Path
 import signal
 import subprocess
@@ -84,15 +85,23 @@ with tempfile.TemporaryDirectory(prefix="nextest-logmon-") as scratch:
     # it (nextest signals the whole process group, so the end is too late); a quick test leaves none.
     stacks=root/"stacks"
     watch=dict(env,STORE_TEST_LOG_STACKS_AFTER_MS="1500",STORE_TEST_LOG_STACKS_DIR=str(stacks))
-    result=subprocess.run(["cargo","nextest","run","--offline","-E","test(hangs_for_ever) | test(quick_with_watchdog)"],
+    result=subprocess.run(["cargo","nextest","run","--offline","--no-fail-fast","-E","test(hangs_for_ever) | test(quick_with_watchdog)"],
                           cwd=root,env=watch,capture_output=True,timeout=90)
     assert result.returncode==100 and b"TIMEOUT" in result.stderr, (result.returncode,result.stderr[-900:])
+    assert re.search(rb"PASS \[.*quick_with_watchdog", result.stderr), ("the quick test ran and passed", result.stderr[-900:])
     files=sorted(stacks.glob("*.txt")) if stacks.is_dir() else []
     assert len(files)==1 and "hangs_for_ever" in files[0].name, ("one stacks file, for the hung test", files)
     text=files[0].read_text(errors="replace")
-    assert "parked_for_the_stack_sample" in text, ("the sample names the parked function", text[:1500])
     hung=[json.loads(l)["event"] for l in (root/"journal").read_text().splitlines()
           if json.loads(l).get("event",{}).get("name","").endswith("hangs_for_ever")][-1]
     assert hung["verdict"]=="ABORTED" and hung["fields"]["stacks"]["path"]==str(files[0]), hung.get("fields",{}).get("stacks")
-    assert hung["fields"]["stacks"]["status"]=="ok", hung["fields"]["stacks"]
+    status=hung["fields"]["stacks"]["status"]
+    assert "status: "+status in text, ("the file states the sampler's status", text[:600])
+    if status=="ok":
+        assert "parked_for_the_stack_sample" in text, ("the sample names the parked function", text[:1500])
+    else:
+        # A host with no sampler, or one ptrace refuses, still gets a file that says why (degraded, not silent).
+        print("nextest: stack sampler degraded on this host (%s); native-symbol check skipped" % status)
+    if Path("/proc/self/task").is_dir():
+        assert "--- /proc wait channels ---" in text, ("Linux keeps each thread's wait channel", text[-600:])
     print("nextest: timeout, leaked descriptor, pass, failed retries, fresh identities, output bounds, breaker and signal verified")

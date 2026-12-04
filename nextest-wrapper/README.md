@@ -60,9 +60,14 @@ one on PATH: macOS `sample <pid> 2`, then `eu-stack -p <pid>`, then
 `gdb -p <pid> -batch -ex 'thread apply all bt'`. On Linux the file also lists each thread's name,
 state and kernel wait channel from `/proc`, which stays readable when ptrace is refused (for example
 `kernel.yama.ptrace_scope=1`, where the sampler is not the test's ancestor). With no sampler, or one
-that fails, the file says so and keeps the sampler's stderr. A sampler run is bounded at 120 s and
-never changes the test's verdict. When the test then fails or is ended, its end event carries
-`fields.stacks = {path, sampler, status}`. Only the test binary is sampled, not processes it starts.
+that fails, the file says so and keeps the sampler's stderr (a sampler cut at its 120 s bound leaves
+only the status). The wrapper never fails a test for a sampler's sake, but sampling pauses the test
+while the sampler attaches (a few seconds under `sample`, longer under `gdb` while it loads symbols),
+so a test racing a deadline in another process can fare differently. When the test then fails or is
+ended, its end event carries `fields.stacks = {path, sampler, status}`; a sampled test that then
+passes keeps its file but its event carries no link. Limits: only the test binary is sampled, not
+processes it starts; a test that exits, or a group signal that arrives, while the sampler runs ends
+the sampler and can leave a `<file>.part` with no `.txt`.
 
 ```sh
 cargo nextest run --profile nightly-logmon

@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use std::{
     env,
     fmt::Write as _,
+    io::Write as _,
     path::{Path, PathBuf},
     process::Stdio,
     time::{Duration, Instant},
@@ -76,12 +77,14 @@ impl Watch {
                 Ok(()) => status,
                 Err(e) => format!("not written: {e}"),
             };
-        eprintln!(
+        // A closed stderr must not panic the wrapper (eprintln would).
+        let _ = writeln!(
+            std::io::stderr(),
             "logmon-nextest-wrapper: stacks of {name} (pid {pid}) at {} ms: {} ({status})",
             age.as_millis(),
             path.display()
         );
-        json!({"path": path, "sampler": sampler, "status": status})
+        json!({"path": path.to_string_lossy(), "sampler": sampler, "status": status})
     }
 }
 
