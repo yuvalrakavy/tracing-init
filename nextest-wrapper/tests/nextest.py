@@ -82,6 +82,8 @@ with tempfile.TemporaryDirectory(prefix="nextest-logmon-") as scratch:
         assert result.returncode==100 and expected in result.stderr, (result.returncode,result.stderr[-900:])
     # A hung test's stacks are sampled once at STORE_TEST_LOG_STACKS_AFTER_MS, before nextest ends
     # it (nextest signals the whole process group, so the end is too late); a quick test leaves none.
+    # Budget: the sampler gets 18.5 s (sample at 1.5 s, terminate at 20 s); `sample` on this tiny
+    # binary takes about 5 s. A slower sampler loses its .txt here though production allows 120 s.
     stacks=root/"stacks"
     watch=dict(env,STORE_TEST_LOG_STACKS_AFTER_MS="1500",STORE_TEST_LOG_STACKS_DIR=str(stacks))
     result=subprocess.run(["cargo","nextest","run","--offline","--no-fail-fast","-E","test(hangs_for_ever) | test(quick_with_watchdog)"],
