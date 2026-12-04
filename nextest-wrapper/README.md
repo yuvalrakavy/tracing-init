@@ -63,7 +63,9 @@ state and kernel wait channel from `/proc`, which stays readable when ptrace is 
 that fails, the file says so and keeps the sampler's stderr (a sampler cut at its 120 s bound leaves
 only the status). The wrapper never fails a test for a sampler's sake, but sampling pauses the test
 while the sampler attaches (a few seconds under `sample`, longer under `gdb` while it loads symbols),
-so a test racing a deadline in another process can fare differently. When the test then fails or is
+so a test racing a deadline in another process can fare differently. The sample's file is written on
+the wrapper's own thread: a stalled evidence directory delays output forwarding and exit handling
+until the write returns. When the test then fails or is
 ended, its end event carries `fields.stacks = {path, sampler, status}`; a sampled test that then
 passes keeps its file but its event carries no link. Limits: only the test binary is sampled, not
 processes it starts; a test that exits, or a group signal that arrives, while the sampler runs ends

@@ -2,7 +2,6 @@
 """Exercise a real nextest run-wrapper hook against an unavailable daemon."""
 import json
 import os
-import re
 from pathlib import Path
 import signal
 import subprocess
@@ -88,7 +87,9 @@ with tempfile.TemporaryDirectory(prefix="nextest-logmon-") as scratch:
     result=subprocess.run(["cargo","nextest","run","--offline","--no-fail-fast","-E","test(hangs_for_ever) | test(quick_with_watchdog)"],
                           cwd=root,env=watch,capture_output=True,timeout=90)
     assert result.returncode==100 and b"TIMEOUT" in result.stderr, (result.returncode,result.stderr[-900:])
-    assert re.search(rb"PASS \[.*quick_with_watchdog", result.stderr), ("the quick test ran and passed", result.stderr[-900:])
+    quick=[json.loads(l)["event"] for l in (root/"journal").read_text().splitlines()
+           if json.loads(l).get("event",{}).get("name","").endswith("quick_with_watchdog")]
+    assert [e["verdict"] for e in quick]==["OK"], ("the quick test ran and passed", quick)
     files=sorted(stacks.glob("*.txt")) if stacks.is_dir() else []
     assert len(files)==1 and "hangs_for_ever" in files[0].name, ("one stacks file, for the hung test", files)
     text=files[0].read_text(errors="replace")
